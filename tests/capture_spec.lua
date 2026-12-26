@@ -103,7 +103,7 @@ describe("a GC dump", function()
         return sessions
       end,
     }
-    dc.setup({ capture = { output_dir = dir, gcdump = { cmd = vim.v.progpath } } })
+    dc.setup({ cmd = vim.v.progpath, capture = { output_dir = dir, gcdump = { cmd = vim.v.progpath } } })
     dc.attach(100, "My App")
   end)
 
@@ -200,7 +200,7 @@ describe("a GC dump", function()
   end)
 
   it("goes to the working directory of the moment by default", function()
-    dc.setup({ capture = { gcdump = { cmd = vim.v.progpath, timeout = 90 } } })
+    dc.setup({ cmd = vim.v.progpath, capture = { gcdump = { cmd = vim.v.progpath, timeout = 90 } } })
     local cwd = vim.fn.getcwd()
     vim.cmd.cd(dir)
     local expected = vim.fn.getcwd()
