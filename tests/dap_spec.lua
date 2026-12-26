@@ -100,10 +100,10 @@ describe("nvim-dap hooks", function()
     dap.fire("event_process", s, { systemProcessId = s.pid })
   end
 
-  local function tick(pid, mb)
+  local function tick(pid, mb, final)
     collectors[pid].on_events({
       { provider = "System.Runtime", name = "Working Set (MB)", tags = "", value = mb, timestamp = "" },
-    })
+    }, final or false)
   end
 
   local function pids()
@@ -409,6 +409,200 @@ describe("nvim-dap hooks", function()
     fake_panel.draw = draw
     assert.are.equal(vim.log.levels.ERROR, notified[1].level)
     assert.truthy(notified[1].msg:find("event_stopped: .*boom"))
+  end)
+
+  describe("the last samples of a collector", function()
+    it("complete the graphs of a process that was stopped", function()
+      start(session(1, 100))
+      tick(100, 1)
+      dc.detach()
+      tick(100, 2, true)
+      assert.are.equal("stopped", last_view.status)
+      assert.are.equal(2, last_state.samples)
+      assert.are.equal(2 * 1024 * 1024, last_state.current.working_set)
+    end)
+
+    it("are dropped when the process left the list, or is collected again", function()
+      local api = session(1, 100)
+      start(api)
+      local old, state = collectors[100], last_state
+      start(session(2, 200))
+      dap.fire("event_terminated", api)
+      last_view = nil
+      tick(100, 1, true)
+      assert.is_nil(last_view)
+      assert.are.equal(0, state.samples)
+      start(session(3, 100))
+      dc.show(100)
+      last_view = nil
+      collectors[100] = old
+      tick(100, 1, true)
+      assert.is_nil(last_view)
+      assert.are.equal(0, last_state.samples)
+      assert.are.equal("starting", dc.processes()[2].status)
+    end)
+
+    it("do not show a paused process as running", function()
+      local api = session(1, 100)
+      start(api)
+      tick(100, 1)
+      dap.fire("event_stopped", api)
+      tick(100, 2, true)
+      assert.are.equal("paused", dc.processes()[1].status)
+    end)
+  end)
+
+  describe("a process that sends nothing", function()
+    local real_now, real_new_timer, real_schedule, now, idle
+
+    before_each(function()
+      real_now, real_new_timer, real_schedule, now = vim.uv.now, vim.uv.new_timer, vim.schedule, 0
+      vim.schedule = function(fn)
+        fn()
+      end
+      vim.uv.now = function()
+        return now
+      end
+      vim.uv.new_timer = function()
+        return {
+          start = function(_, _, _, fn)
+            idle = fn
+          end,
+          stop = function() end,
+          close = function() end,
+        }
+      end
+    end)
+
+    after_each(function()
+      vim.uv.now, vim.uv.new_timer, vim.schedule = real_now, real_new_timer, real_schedule
+    end)
+
+    -- Let `seconds` pass, then run the timer that checks
+    local function pass(seconds)
+      now = now + seconds * 1000
+      idle()
+    end
+
+    it("is reported once after ten refresh intervals, until its first data", function()
+      dc.setup({ refresh_interval = 2 })
+      start(session(1, 100))
+      pass(19)
+      assert.is_nil(last_view.waiting)
+      assert.are.same({}, notified)
+      pass(1)
+      assert.are.equal(20, last_view.waiting)
+      assert.are.equal("starting", last_view.status)
+      pass(100)
+      assert.are.equal(1, #notified)
+      assert.truthy(notified[1].msg:find("App1 (pid 100): no data after 20 s", 1, true))
+      tick(100, 1)
+      assert.is_nil(last_view.waiting)
+      assert.are.equal("running", last_view.status)
+      pass(100)
+      assert.is_nil(last_view.waiting)
+      assert.are.equal(1, #notified)
+    end)
+
+    it("is told apart from another one that does", function()
+      start(session(1, 100))
+      start(session(2, 200))
+      pass(5)
+      tick(100, 1)
+      pass(5)
+      assert.are.equal(1, #notified)
+      assert.truthy(notified[1].msg:find("pid 200", 1, true))
+      dc.show(100)
+      assert.is_nil(last_view.waiting)
+      dc.show(200)
+      assert.are.equal(10, last_view.waiting)
+    end)
+
+    it("is not waited for while paused, and from the start once continued", function()
+      local api = session(1, 100)
+      start(api)
+      pass(8)
+      dap.fire("event_stopped", api)
+      pass(100)
+      assert.are.same({}, notified)
+      dap.fire("event_continued", api)
+      pass(9)
+      assert.are.same({}, notified)
+      -- "running" since the debugger continued, still without any data
+      pass(1)
+      assert.are.equal("running", last_view.status)
+      assert.are.equal(10, last_view.waiting)
+      assert.are.equal(1, #notified)
+      tick(100, 1)
+      assert.is_nil(last_view.waiting, "cleared although the status does not change")
+    end)
+
+    it("is waited for from the start when the session that paused it ends", function()
+      dc.attach(100, "Manual")
+      local api = session(1, 100)
+      start(api)
+      dap.fire("event_stopped", api)
+      pass(100)
+      dap.fire("event_terminated", api)
+      pass(9)
+      assert.are.same({}, notified)
+      pass(1)
+      assert.are.equal(1, #notified)
+    end)
+
+    it("is reported again when its data stops arriving", function()
+      start(session(1, 100))
+      pass(1)
+      tick(100, 1)
+      pass(9)
+      assert.are.same({}, notified)
+      pass(1)
+      assert.are.equal(1, #notified)
+      assert.truthy(notified[1].msg:find("App1 (pid 100): no new data for 10 s", 1, true))
+      assert.are.equal("running", last_view.status)
+      assert.are.equal(10, last_view.waiting)
+      assert.is_true(last_view.received)
+      pass(100)
+      assert.are.equal(1, #notified)
+      -- The same sample time, so nothing is committed: redrawn all the same
+      tick(100, 1)
+      assert.is_nil(last_view.waiting)
+    end)
+
+    it("is given twice its longest wait, pauses aside", function()
+      local api = session(1, 100)
+      start(api)
+      pass(8)
+      tick(100, 1)
+      pass(15)
+      assert.are.same({}, notified)
+      tick(100, 1)
+      -- Neither a pause that ends with an event nor one that ends with data
+      dap.fire("event_stopped", api)
+      pass(100)
+      dap.fire("event_continued", api)
+      tick(100, 1)
+      dap.fire("event_stopped", api)
+      pass(100)
+      tick(100, 1)
+      pass(29)
+      assert.are.same({}, notified)
+      pass(1)
+      assert.are.equal(1, #notified)
+      assert.are.equal(30, last_view.waiting)
+    end)
+
+    it("is no longer waited for once stopped or ended", function()
+      start(session(1, 100))
+      start(session(2, 200))
+      pass(10)
+      dc.detach()
+      assert.is_nil(last_view.waiting)
+      collectors[100].on_exit()
+      dc.show(100)
+      assert.is_nil(last_view.waiting)
+      assert.are.equal("stopped", last_view.status)
+    end)
   end)
 
   it("ignores sessions of other adapters", function()

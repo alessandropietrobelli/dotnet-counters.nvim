@@ -255,11 +255,14 @@ machine’s RAM.
 
 - **One collector per process.** The runtime accepts a single metrics session at a time: if
     another `dotnet-counters`, `dotnet-monitor` or IDE profiler is already collecting from the same process,
-    attaching fails with "concurrent sessions are not supported" and the panel says so.
+    attaching fails and the panel says that another session is already in progress.
 - **About a second of delay.** `dotnet-counters` only writes to a file, in chunks of ~10 KB, so
-    samples land with roughly one refresh interval of lag.
+    samples land with roughly one refresh interval of lag. With few counters a chunk takes longer
+    to fill: after ten refresh intervals without any data the panel says that nothing has arrived
+    yet, and keeps waiting. It also says so when data stops arriving, after the same time, or
+    twice the longest wait so far if that is more.
 - **Temporary file.** The collector writes ~10 KB/s to a temporary file, which is restarted past
-    `max_file_size` (a gap of a sample or two) and deleted when collection stops.
+    `max_file_size` (a gap of a few samples) and deleted when collection stops.
 - **The cost grows with each process.** Every process collected runs its own
     `dotnet-counters` and writes its own temporary file, so three services
     debugged together cost three times one.

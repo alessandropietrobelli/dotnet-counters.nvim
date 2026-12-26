@@ -5,6 +5,20 @@ describe("collector failure", function()
     assert.is_nil(collector.failure(0, 0, "Starting a counter session. Press Q to quit.\nFile saved to x.json\n"))
   end)
 
+  it("reads an error reported with exit code 0", function()
+    -- What dotnet-counters 9 and 10 do when the process already has a session
+    assert.equals(
+      "Another metrics collection session is already in progress for the target process.",
+      collector.failure(
+        0,
+        0,
+        "Starting a counter session. Press Q to quit.\n"
+          .. "Error: Another metrics collection session is already in progress for the target process.\n"
+          .. "Concurrent sessions are not supported.\n"
+      )
+    )
+  end)
+
   it("reads an error line", function()
     assert.equals(
       "Concurrent sessions are not supported.",

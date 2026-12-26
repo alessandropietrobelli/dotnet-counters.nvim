@@ -67,7 +67,8 @@ end
 ---@field collector DotnetCountersCollector? nil once collection stopped
 ---@field owner integer? the nvim-dap session debugging it
 ---@field by_hand boolean? attached by hand before a session debugged it: kept when that ends
----@field last_event integer uv.now() of the last event
+---@field last_event integer uv.now() of the last event, or since when the next one is waited for
+---@field longest_wait integer the longest time between two events so far, in ms
 
 -- Every process collected, or stopped but still on screen, in the order they were attached.
 -- One `dotnet-counters collect` runs for each, as it takes a single process. The panel shows one of them, `shown`.
@@ -156,6 +157,40 @@ local function stop_idle_timer()
   end
 end
 
+-- Refresh intervals without any data after which the panel says so
+local QUIET_INTERVALS = 10
+
+--- Say, once, that a process sends nothing: none yet, or no more, as after a restart of
+--- `dotnet-counters` that did not work or when its file is gone. Not a failure by itself: it writes
+--- in blocks, and with few counters filling one takes longer.
+---@param p DotnetCountersProcess
+local function check_waiting(p)
+  -- A process the debugger has paused sends nothing
+  if p.view.waiting or p.view.status == "paused" then
+    return
+  end
+  local limit = M.config.refresh_interval * QUIET_INTERVALS
+  if p.view.received then
+    -- Its blocks may always take that long
+    limit = math.max(limit, math.ceil(2 * p.longest_wait / 1000))
+  end
+  if uv.now() - p.last_event < limit * 1000 then
+    return
+  end
+  p.view.waiting = limit
+  local msg = p.view.received and "no new data for %g s, still waiting."
+    or "no data after %g s, still waiting. With few counters the first data can take longer."
+  notify(("%s (pid %d): " .. msg):format(p.name or "process", p.pid, limit), vim.log.levels.WARN)
+  redraw_if_shown(p)
+end
+
+--- The debugger lets a process run again.
+---@param p DotnetCountersProcess
+local function resumed(p)
+  p.view.status = "running"
+  p.last_event = uv.now()
+end
+
 -- A tick is only committed when the next one starts. When a process is paused the next one
 -- never comes, so commit after a quiet period to show the last sample anyway.
 local function start_idle_timer()
@@ -175,6 +210,7 @@ local function start_idle_timer()
             p.state:commit()
             redraw_if_shown(p)
           end
+          check_waiting(p)
         end
       end
       if not collecting then
@@ -191,6 +227,7 @@ local function stop(p)
     p.collector:stop()
     p.collector = nil
   end
+  p.view.waiting = nil
   if p.view.status ~= "error" then
     p.view.status = "stopped"
   end
@@ -330,6 +367,7 @@ local function attach(pid, name, owner)
     owner = owner or (existing and existing.owner),
     by_hand = existing and existing.by_hand,
     last_event = uv.now(),
+    longest_wait = 0,
   }
 
   local this
@@ -339,17 +377,33 @@ local function attach(pid, name, owner)
     counters = M.config.counters,
     refresh_interval = M.config.refresh_interval,
     max_file_size = M.config.max_file_size,
-    on_events = function(events)
+    on_events = function(events, final)
       if p.collector ~= this then
+        -- Stopped: its last samples still complete the graphs, unless it left the list
+        if final and find(pid) == p then
+          p.state:add(events)
+          p.state:commit()
+          redraw_if_shown(p)
+        end
         return
       end
+      -- A pause is not a wait
+      if p.view.status ~= "paused" then
+        p.longest_wait = math.max(p.longest_wait, uv.now() - p.last_event)
+      end
       p.last_event = uv.now()
-      local changed = p.view.status == "starting" or p.view.status == "paused"
+      -- The panel says so, whatever the status
+      local was_waiting = not p.view.received or p.view.waiting ~= nil
+      p.view.received = true
+      p.view.waiting = nil
+      -- The last samples of a collector being replaced were taken before a pause: still paused
+      local changed = not final and (p.view.status == "starting" or p.view.status == "paused")
       if changed then
         p.view.status = "running"
       end
       -- Samples redraw only the process shown; a new status also shows in the others' header
-      if p.state:add(events) and p == shown or changed then
+      local committed = p.state:add(events)
+      if changed or (p == shown and (committed or was_waiting)) then
         redraw()
       end
     end,
@@ -358,6 +412,7 @@ local function attach(pid, name, owner)
         return
       end
       p.collector = nil
+      p.view.waiting = nil
       p.state:commit()
       if err then
         failed(p, err)
@@ -516,7 +571,7 @@ function M.hook_dap()
   listen("after", "event_continued", function(session)
     local p = owned_by(session)
     if p and p.collector and p.view.status == "paused" then
-      p.view.status = "running"
+      resumed(p)
       redraw()
     end
   end)
@@ -530,7 +585,7 @@ function M.hook_dap()
       -- Attached by hand before the session: collected as before, now that nothing pauses it
       p.by_hand = nil
       if p.view.status == "paused" then
-        p.view.status = "running"
+        resumed(p)
       end
     elseif M.config.dap.close_on_exit then
       remove(p)
