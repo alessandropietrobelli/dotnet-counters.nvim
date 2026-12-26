@@ -189,6 +189,24 @@ describe("panel content", function()
     end
   end)
 
+  it("gives the capture one line inside the panel, whatever its state", function()
+    local file = "/dumps/Company.Product.Service.Api_12345_20261226_120000.gcdump"
+    for status, start in pairs({
+      running = "◌ GC dump… 12 s",
+      stopping = "◌ GC dump: stopping…",
+      done = "✓ GC dump 2.0 KB: Company.Prod",
+      cancelled = "■ GC dump cancelled",
+      failed = "✗ GC dump failed: the process",
+    }) do
+      local c = { label = "GC dump", status = status, elapsed = 12, file = file, size = 2048 }
+      c.message = "the process ended before it was complete"
+      local view = { status = "running", pid = 1, name = "Api", capture = c }
+      local lines = render.build(metrics.new(10), view, { width = 40, graph_height = 2 })
+      assert.equals(start, lines[3].text:sub(1, #start))
+      assert.is_true(vim.fn.strdisplaywidth(lines[3].text) <= 38)
+    end
+  end)
+
   it("keeps the header inside a narrow panel, the key hint going first", function()
     local view = {
       status = "error",

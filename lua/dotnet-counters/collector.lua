@@ -84,18 +84,20 @@ function M.failure(code, signal, output)
   return signal ~= 0 and ("killed by signal %d"):format(signal) or ("exited with code %d"):format(code)
 end
 
---- Resolve the dotnet-counters executable: explicit config, PATH, then the global tools dir.
+--- Resolve the executable of a .NET tool: explicit config, PATH, then the global tools dir.
 ---@param cmd string?
+---@param tool string? dotnet-counters by default
 ---@return string?
-function M.find_cmd(cmd)
+function M.find_cmd(cmd, tool)
+  tool = tool or "dotnet-counters"
   if cmd and cmd ~= "" then
     return vim.fn.executable(cmd) == 1 and cmd or nil
   end
-  local path = vim.fn.exepath("dotnet-counters")
+  local path = vim.fn.exepath(tool)
   if path ~= "" then
     return path
   end
-  local tools = vim.fn.expand("~/.dotnet/tools/dotnet-counters")
+  local tools = vim.fn.expand("~/.dotnet/tools/" .. tool)
   if vim.fn.executable(tools) == 1 then
     return tools
   end
@@ -104,7 +106,7 @@ end
 --- Whether the process no longer exists. One that cannot be signalled (EPERM) does.
 ---@param pid integer
 ---@return boolean
-local function gone(pid)
+function M.gone(pid)
   local _, _, code = uv.kill(pid, 0)
   return code == "ESRCH"
 end
@@ -184,7 +186,7 @@ function Collector:exited(run, err)
   if self.rotating then
     self.rotating = false
     self:respawn()
-  elseif self.rotated and not run.received and gone(self.opts.pid) then
+  elseif self.rotated and not run.received and M.gone(self.opts.pid) then
     -- The process ended just as its collector was being replaced: nothing failed
     self:finish()
   elseif self.rotated and not run.received and self.retries > 0 and session_taken(err) then
@@ -201,7 +203,7 @@ end
 
 --- Start again after a rotation, now that the old `dotnet-counters` has exited.
 function Collector:respawn()
-  if gone(self.opts.pid) then
+  if M.gone(self.opts.pid) then
     self:finish()
     return
   end

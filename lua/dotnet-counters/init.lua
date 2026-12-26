@@ -1,6 +1,8 @@
+local capture = require("dotnet-counters.capture")
 local collector = require("dotnet-counters.collector")
 local metrics = require("dotnet-counters.metrics")
 local panel = require("dotnet-counters.panel")
+local render = require("dotnet-counters.render")
 
 local M = {}
 
@@ -24,6 +26,17 @@ M.default_config = {
     max_tag_sets = 5,
     -- Instruments that get a full graph instead of a line, e.g. { "orders.processed" }
     graphs = {},
+  },
+  -- Files captured from the process shown with `D` in the panel, or :DotnetCounters gcdump
+  capture = {
+    -- Where they go, created if missing; nil is the working directory at that moment
+    output_dir = nil,
+    gcdump = {
+      -- dotnet-gcdump executable; nil looks in PATH and then ~/.dotnet/tools
+      cmd = nil,
+      -- Seconds before giving up; a large heap can need more
+      timeout = 30,
+    },
   },
   dap = {
     -- Attach and open the panel when a debug session of one of these adapters starts a process
@@ -94,6 +107,7 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
     end
     -- Also those stopped just before: nvim-dap ends its sessions first when Neovim exits
     collector.leave()
+    capture.leave()
   end,
 })
 
@@ -119,6 +133,16 @@ local function redraw()
       end
     end
     view = vim.tbl_extend("force", shown.view, { others = others, index = nil, count = #processes })
+    local c = capture.last(shown.pid)
+    view.capture = c
+      and {
+        label = c.label,
+        status = c.status,
+        elapsed = capture.elapsed(c),
+        file = c.file,
+        size = c.size,
+        message = c.message,
+      }
     for i, p in ipairs(processes) do
       if p == shown then
         view.index = i
@@ -364,7 +388,7 @@ local function attach(pid, name, owner)
       existing.owner = owner
     end
     shown = existing
-    panel.open(M.config.window, reset, M.next)
+    panel.open(M.config.window, reset, M.next, M.gcdump)
     redraw()
     return existing
   end
@@ -373,6 +397,10 @@ local function attach(pid, name, owner)
     return
   end
   name = name or (existing and existing.name)
+  if not existing then
+    -- An ended capture was of an earlier process with this pid
+    capture.forget(pid)
+  end
   ---@type DotnetCountersProcess
   local p = {
     pid = pid,
@@ -454,7 +482,7 @@ local function attach(pid, name, owner)
   else
     failed(p, tostring(started))
   end
-  panel.open(M.config.window, reset, M.next)
+  panel.open(M.config.window, reset, M.next, M.gcdump)
   redraw()
   return p
 end
@@ -469,7 +497,7 @@ function M.attach(pid, name)
 end
 
 function M.open()
-  panel.open(M.config.window, reset, M.next)
+  panel.open(M.config.window, reset, M.next, M.gcdump)
   redraw()
 end
 
@@ -551,6 +579,87 @@ function M.pick()
     proc:kill("sigkill")
     fail(("`dotnet-counters ps` did not answer in %g s"):format(M.ps_timeout / 1000))
   end, M.ps_timeout)
+end
+
+--- Whether the debugger has the process paused. nvim-dap knows best: the status also misses a
+--- process no longer collected, and stays "paused" after continuing until the next sample.
+---@param p DotnetCountersProcess
+---@return boolean
+local function paused(p)
+  local dap = package.loaded["dap"]
+  local session = p.owner and dap and dap.sessions and dap.sessions()[p.owner]
+  if session then
+    return session.stopped_thread_id ~= nil
+  end
+  return p.view.status == "paused"
+end
+
+local CAPTURE_LEVELS = { cancelled = vim.log.levels.INFO, failed = vim.log.levels.ERROR }
+
+---@param c DotnetCountersCapture
+local function captured(c)
+  local result = c.status == "done" and ("%s (%s)"):format(c.file, render.bytes(c.size)) or c.message or c.status
+  notify(("%s of %s (pid %d): %s"):format(c.label, c.name or "process", c.pid, result), CAPTURE_LEVELS[c.status])
+end
+
+--- Take a GC dump of the process shown, collected or not. It goes on if the process is detached
+--- or leaves the list, and ends with a notification.
+function M.gcdump()
+  local tool, opts = capture.tools.gcdump, M.config.capture.gcdump
+  local p = shown
+  if not p then
+    notify("No .NET process is shown: attach to one first", vim.log.levels.WARN)
+    return
+  end
+  local who = ("%s (pid %d)"):format(p.name or "process", p.pid)
+  if paused(p) then
+    notify(("%s is paused in the debugger: continue it, then take the %s"):format(who, tool.label), vim.log.levels.WARN)
+    return
+  end
+  local cmd = collector.find_cmd(opts.cmd, tool.cmd)
+  if not cmd then
+    notify(
+      opts.cmd and ("capture.gcdump.cmd is not an executable: %s"):format(opts.cmd)
+        or ("%s not found. Install it with `dotnet tool install -g %s`."):format(tool.cmd, tool.cmd),
+      vim.log.levels.ERROR
+    )
+    return
+  end
+  local c, err = capture.start(tool, {
+    cmd = cmd,
+    pid = p.pid,
+    name = p.name,
+    -- Absolute, with ~ expanded
+    dir = vim.fn.fnamemodify(M.config.capture.output_dir or vim.fn.getcwd(), ":p"),
+    timeout = opts.timeout,
+    on_change = function(c)
+      if shown and shown.pid == c.pid then
+        redraw()
+      end
+    end,
+    on_exit = captured,
+  })
+  if not c then
+    notify(("%s of %s: %s"):format(tool.label, who, err), vim.log.levels.ERROR)
+  end
+  redraw()
+end
+
+--- Cancel the capture of the process shown or, if it has none, those of processes that have left
+--- the list, which can no longer be shown.
+function M.cancel()
+  if shown and capture.cancel(shown.pid) then
+    return
+  end
+  local cancelled = false
+  for _, pid in ipairs(capture.pids()) do
+    if not find(pid) then
+      cancelled = capture.cancel(pid) or cancelled
+    end
+  end
+  if not cancelled then
+    notify("The process shown is not being captured")
+  end
 end
 
 local dap_hooked = false
@@ -655,8 +764,23 @@ function M.hook_dap()
       attach(body.systemProcessId, name, session.id)
     end
   end)
+  -- Captures already warned about
+  local warned = setmetatable({}, { __mode = "k" })
   listen("after", "event_stopped", function(session)
     local p = owned_by(session)
+    local c = p and capture.running(p.pid)
+    -- Once per capture: stepping stops it again and again
+    if c and not warned[c] then
+      warned[c] = true
+      notify(
+        ("%s (pid %d) was paused during its %s, which waits until it continues"):format(
+          c.name or "process",
+          c.pid,
+          c.label
+        ),
+        vim.log.levels.WARN
+      )
+    end
     if p and p.collector then
       p.view.status = "paused"
       p.state:commit()
@@ -705,6 +829,31 @@ function M.hook_dap()
   listen("before", "disconnect", finished)
 end
 
+--- Replace the wrong values of `capture` with the defaults, saying so.
+local function check_capture()
+  local default = M.default_config.capture
+  local function check(tbl, key, name, ok, expected, fallback)
+    if not ok then
+      notify(
+        ("%s: expected %s, got %s; using the default"):format(name, expected, vim.inspect(tbl[key])),
+        vim.log.levels.WARN
+      )
+      tbl[key] = vim.deepcopy(fallback)
+    end
+  end
+  local function path(value)
+    return value == nil or (type(value) == "string" and value ~= "")
+  end
+  check(M.config, "capture", "capture", type(M.config.capture) == "table", "a table", default)
+  local c = M.config.capture
+  check(c, "output_dir", "capture.output_dir", path(c.output_dir), "a path", nil)
+  check(c, "gcdump", "capture.gcdump", type(c.gcdump) == "table", "a table", default.gcdump)
+  local g = c.gcdump
+  check(g, "cmd", "capture.gcdump.cmd", path(g.cmd), "a path", nil)
+  local whole = type(g.timeout) == "number" and g.timeout >= 1 and g.timeout == math.floor(g.timeout)
+  check(g, "timeout", "capture.gcdump.timeout", whole, "a whole number of seconds", default.gcdump.timeout)
+end
+
 ---@param opts DotnetCountersConfig?
 function M.setup(opts)
   M.config = vim.tbl_deep_extend("force", vim.deepcopy(M.default_config), opts or {})
@@ -732,6 +881,7 @@ function M.setup(opts)
       custom.max_tag_sets = M.default_config.custom.max_tag_sets
     end
   end
+  check_capture()
   if package.loaded["dap"] then
     M.hook_dap()
   else

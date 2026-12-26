@@ -44,6 +44,7 @@ renders the panel once per sample.
 
 - Neovim 0.10+
 - `dotnet-counters`: `dotnet tool install -g dotnet-counters`
+- `dotnet-gcdump`: `dotnet tool install -g dotnet-gcdump` — optional, for [GC dumps](#gc-dumps)
 - [nvim-dap](https://github.com/mfussenegger/nvim-dap) with a .NET adapter (netcoredbg) for the
   automatic panel — optional, `:DotnetCounters attach` works without it
 
@@ -77,13 +78,41 @@ With [lazy.nvim](https://github.com/folke/lazy.nvim):
 | `:DotnetCounters detach` | Stop collecting from the process shown, keep its last data on screen |
 | `:DotnetCounters detach all` | Stop collecting from every process |
 | `:DotnetCounters reset` | Clear history, peaks and totals of the process shown |
+| `:DotnetCounters gcdump` | Take a GC dump of the process shown |
+| `:DotnetCounters cancel` | Cancel the capture of the process shown, or those of processes that have left the list |
 | `:DotnetCounters open` / `close` | Open or close the panel |
 
-In the panel, `q` closes it, `r` resets the history of the process shown, and `<Tab>` / `<S-Tab>`
-show the next or previous process. Processes that stopped leave the list when another one starts
-being collected. A process you attached by hand stays collected when a debug session that attached
-to it ends. The panel's window keeps to the panel (`winfixbuf`): `:edit` there fails instead of
-replacing it. If it is the last window, closing the panel leaves it empty.
+In the panel, `q` closes it, `r` resets the history of the process shown, `D` takes a GC dump of it,
+and `<Tab>` / `<S-Tab>` show the next or previous process. Processes that stopped leave the list
+when another one starts being collected. A process you attached by hand stays collected when a debug
+session that attached to it ends. The panel's window keeps to the panel (`winfixbuf`): `:edit` there
+fails instead of replacing it. If it is the last window, closing the panel leaves it empty.
+
+### GC dumps
+
+When memory climbs, `D` in the panel (or `:DotnetCounters gcdump`) takes a GC dump of the process
+shown with [`dotnet-gcdump`](https://learn.microsoft.com/dotnet/core/diagnostics/dotnet-gcdump): the
+types on the managed heap, how many objects and bytes each takes, and what keeps them alive. It works
+while the counters are being collected. The panel shows the time elapsed and then the result, and a
+notification gives the full path of the file, `<name>_<pid>_<timestamp>.gcdump`.
+
+- **It forces a full garbage collection**, which can suspend the process for long when the heap is
+  large: think twice before taking one in production.
+- **Mind where it goes.** By default that is Neovim's working directory, often a repository: add
+  `*.gcdump` to `.gitignore`, or set `capture.output_dir`.
+- **Mind who gets it.** A GC dump has the names of your types and assemblies, with counts, sizes and
+  references. It does not have the values of the objects, such as the text of a string, unlike a full
+  memory dump.
+- **To open it**, `dotnet-gcdump report FILE` prints the heap by type on any system; on Windows,
+  Visual Studio and [PerfView](https://github.com/microsoft/perfview) open it, and Visual Studio also
+  compares two of them.
+- **A process paused in the debugger** cannot be captured, since its runtime is suspended: continue it
+  first. If it pauses during a capture, the capture waits, and is stopped 15 seconds after
+  `capture.gcdump.timeout`.
+- **One capture at a time for each process.** Detaching, or the end of the debug session, does not
+  cancel it; `:DotnetCounters cancel` does, and so does leaving Neovim, which can take up to 10
+  seconds. No partial file is left.
+- **Large heaps** can come out incomplete on runtimes before .NET 11, where events can be lost.
 
 ## Configuration
 
@@ -109,6 +138,17 @@ require("dotnet-counters").setup({
     max_tag_sets = 5,
     -- Instruments that get a full graph instead of a line, e.g. { "orders.processed" }
     graphs = {},
+  },
+  -- Files captured from the process shown with `D` in the panel, or :DotnetCounters gcdump
+  capture = {
+    -- Where they go, created if missing; nil is the working directory at that moment
+    output_dir = nil,
+    gcdump = {
+      -- dotnet-gcdump executable; nil looks in PATH and then ~/.dotnet/tools
+      cmd = nil,
+      -- Seconds before giving up; a large heap can need more
+      timeout = 30,
+    },
   },
   dap = {
     -- Attach and open the panel when a debug session of one of these adapters starts a process
@@ -236,7 +276,8 @@ Two more plugins for .NET in Neovim, by the same author:
 
 dotnet-counters.nvim is an independent project. It is not affiliated with, endorsed or sponsored by
 Microsoft or the .NET Foundation. It runs Microsoft's `dotnet-counters` tool, whose name it takes to
-say what it works with; .NET and ASP.NET Core are trademarks of their respective owners.
+say what it works with, and `dotnet-gcdump`; .NET and ASP.NET Core are trademarks of their
+respective owners.
 
 ## License
 

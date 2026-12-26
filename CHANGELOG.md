@@ -11,6 +11,13 @@ commands may land in a minor release; they will always be listed here.
 
 ### Added
 
+- `D` in the panel and `:DotnetCounters gcdump` take a GC dump of the process
+  shown with `dotnet-gcdump`, an optional tool. The panel shows the time elapsed
+  and the result, a notification gives the path, and `:DotnetCounters cancel`
+  cancels it. `capture.output_dir` sets the directory (the working directory by
+  default), `capture.gcdump.timeout` the seconds before giving up and
+  `capture.gcdump.cmd` the executable; `:checkhealth` says whether it is found
+  ([#4](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/4)).
 - A process that has sent no data after ten refresh intervals says so in the
   panel, and in one notification, until its first data arrives. It is still
   waited for: with few counters `dotnet-counters` takes longer to write. Time

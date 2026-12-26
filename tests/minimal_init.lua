@@ -10,3 +10,5 @@ end
 vim.opt.runtimepath:prepend(plenary)
 
 vim.opt.swapfile = false
+-- Spec files may run at the same time: keep them off the shared ShaDa file
+vim.o.shada = ""

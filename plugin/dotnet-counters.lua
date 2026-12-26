@@ -42,6 +42,12 @@ local subcommands = {
   prev = function()
     require("dotnet-counters").next(-1)
   end,
+  gcdump = function()
+    require("dotnet-counters").gcdump()
+  end,
+  cancel = function()
+    require("dotnet-counters").cancel()
+  end,
   reset = function()
     require("dotnet-counters").reset()
   end,
