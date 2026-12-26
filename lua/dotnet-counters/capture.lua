@@ -21,6 +21,8 @@ M.leave_timeout = 10
 ---@field cmd string executable, also the name of its NuGet package
 ---@field ext string extension of the file
 ---@field args fun(pid: integer, file: string, timeout: integer): string[]
+---@field partial table<string, string>? what it prints when it left something out though it succeeds,
+---  and how to say it
 
 ---@type table<string, DotnetCountersTool>
 M.tools = {
@@ -32,6 +34,9 @@ M.tools = {
       -- Without -v it does not say why it failed
       return { "collect", "-v", "-p", tostring(pid), "-o", file, "-t", tostring(timeout) }
     end,
+    partial = {
+      ["Exceeded max node count"] = "incomplete: the heap has more objects than the tool can hold",
+    },
   },
 }
 
@@ -50,9 +55,11 @@ M.tools = {
 ---@field name string?
 ---@field file string
 ---@field status "running"|"stopping"|"done"|"cancelled"|"failed"
----@field message string? why it failed
+---@field message string? why it failed; when done, what the file lacks
+---@field incomplete boolean? done, but the file lacks something
 ---@field size integer? bytes, once done
 ---@field timed_out integer? seconds it had been running when it was stopped for taking too long
+---@field private tool DotnetCountersTool
 ---@field private opts DotnetCountersCaptureOpts
 ---@field private started integer uv.now()
 ---@field private interrupted integer? uv.now() when it was sent SIGINT
@@ -88,8 +95,8 @@ function M.path(dir, name, pid, ext)
   return path
 end
 
---- Why a tool failed, from what it printed: that it timed out, the "[Error] …" line, without the exception's type,
---- or else the first one on stderr that is not a warning.
+--- Why a tool failed, from what it printed: that it timed out or got no data, the "[Error] …" line,
+--- without the exception's type, or else the first one on stderr that is not a warning.
 ---@param result vim.SystemCompleted
 ---@return string
 function M.failure(result)
@@ -99,6 +106,10 @@ function M.failure(result)
     return ("timed out after %s s; a large heap can need a longer timeout"):format(timeout)
   end
   local msg = (stdout .. "\n" .. stderr):match("%[[Ee][Rr][Rr][Oo][Rr]%]%s*([^\r\n]*%S)")
+  -- It gives the process 5 seconds to start sending, whatever its timeout
+  if not msg and stdout:find("Assume no .NET Heap", 1, true) then
+    return "the process sent no heap data in 5 s. It may be busy: try again"
+  end
   if msg then
     msg = msg:gsub("^Exception during gcdump:%s*", "")
     return (msg:gsub("^[%w_%.`]+Exception:%s*", ""))
@@ -173,6 +184,11 @@ local function finish(c)
   -- It may have finished just before it was stopped: that file is good
   if complete(c) then
     c.status = "done"
+    for text, message in pairs(c.tool.partial or {}) do
+      if (c.exited.stdout or ""):find(text, 1, true) then
+        c.incomplete, c.message = true, message
+      end
+    end
   elseif c.timed_out then
     c.status = "failed"
     c.message = ("no result after %d s, stopped. The process may be paused or suspended"):format(c.timed_out)
@@ -213,6 +229,7 @@ function M.start(tool, opts)
     name = opts.name,
     file = M.path(opts.dir, opts.name, opts.pid, tool.ext),
     status = "running",
+    tool = tool,
     opts = opts,
     started = uv.now(),
   }

@@ -37,6 +37,7 @@ describe("a GC dump", function()
       now = vim.uv.now,
       kill = vim.uv.kill,
       start = collector.start,
+      leave = collector.leave,
       executable = vim.fn.executable,
       exepath = vim.fn.exepath,
     }
@@ -97,6 +98,8 @@ describe("a GC dump", function()
     collector.start = function()
       return { stop = function() end }
     end
+    -- It waits too, for its own processes
+    collector.leave = function() end
     package.loaded["dap"] = {
       listeners = listeners,
       sessions = function()
@@ -117,6 +120,7 @@ describe("a GC dump", function()
     vim.wait, vim.notify = real.wait, real.notify
     vim.uv.new_timer, vim.uv.now, vim.uv.kill = real.new_timer, real.now, real.kill
     collector.start, vim.fn.executable, vim.fn.exepath = real.start, real.executable, real.exepath
+    collector.leave = real.leave
     dc.detach_all()
     panel.close()
     capture.forget(100)
@@ -184,6 +188,34 @@ describe("a GC dump", function()
     assert.same({ vim.fs.basename(proc.file) }, files())
   end)
 
+  it("says when the tool left objects out, though it succeeded", function()
+    dc.gcdump()
+    procs[1]:write(10)
+    procs[1]:exit(0, "[WARNING]: Exceeded max node count 10000000. Processed 1/2 nodes\n\tFinished writing 10 bytes.\n")
+    assert.matches("%(10 B%), incomplete: the heap has more objects than the tool can hold$", last().msg)
+    assert.equals(LEVELS.WARN, last().level)
+    shows("▲ GC dump 10 B, incomplete")
+    assert.equals(1, #files())
+  end)
+
+  it("redraws the panel only for the process shown", function()
+    dc.gcdump()
+    local timer = timers[#timers]
+    dc.attach(200, "Worker")
+    local redraws, draw = 0, panel.draw
+    panel.draw = function(...)
+      redraws = redraws + 1
+      return draw(...)
+    end
+    timer.fn()
+    assert.equals(0, redraws)
+    dc.show(100)
+    redraws = 0
+    timer.fn()
+    panel.draw = draw
+    assert.equals(1, redraws)
+  end)
+
   it("shows the time elapsed, though nothing is collected", function()
     dc.detach()
     dc.gcdump()
@@ -208,6 +240,15 @@ describe("a GC dump", function()
     vim.cmd.cd(cwd)
     assert.equals(expected, vim.fs.dirname(procs[1].file))
     assert.equals("90", procs[1].cmd[#procs[1].cmd])
+  end)
+
+  it("expands ~ in the directory", function()
+    local home = vim.env.HOME
+    vim.env.HOME = dir
+    dc.config.capture.output_dir = "~/dumps"
+    dc.gcdump()
+    vim.env.HOME = home
+    assert.equals(vim.uv.fs_realpath(dir) .. "/dumps", vim.uv.fs_realpath(vim.fs.dirname(procs[1].file)))
   end)
 
   it("creates the directory, or says that it cannot", function()
@@ -270,6 +311,14 @@ describe("a GC dump", function()
         "timed out after 30 s; a large heap can need a longer timeout",
         255,
         " 30.0s: Timed out after 30 seconds\n[Error] Exception during gcdump: X.YException: no end\n"
+      )
+    end)
+
+    it("says that no heap data came, whatever the timeout", function()
+      fails(
+        "the process sent no heap data in 5 s. It may be busy: try again",
+        255,
+        "  5.1s: Assume no .NET Heap\n\tFailed to collect gcdump. Try running with '-v' for more information.\n"
       )
     end)
 
@@ -416,6 +465,25 @@ describe("a GC dump", function()
     assert.is_nil(panel_text():find("GC dump", 1, true))
   end)
 
+  it("does not show it either when that process ended and is still listed", function()
+    local collected
+    collector.start = function(opts)
+      collected = opts
+      return { stop = function() end }
+    end
+    dc.attach(200, "Worker")
+    dc.gcdump()
+    procs[1]:exit(255)
+    -- Detached and collected again: the same process
+    dc.detach()
+    dc.attach(200)
+    shows("✗ GC dump failed")
+    collected.on_exit()
+    shows("✗ GC dump failed")
+    dc.attach(200)
+    assert.is_nil(panel_text():find("GC dump", 1, true))
+  end)
+
   it("needs a process", function()
     package.loaded["dotnet-counters"] = nil
     local fresh = require("dotnet-counters")
@@ -499,7 +567,17 @@ describe("a GC dump", function()
     end
 
     it("is only information in :checkhealth", function()
-      assert.matches("^info: .*dotnet tool install %-g dotnet%-gcdump", check("/no/such/gcdump"))
+      vim.fn.exepath = function()
+        return ""
+      end
+      vim.fn.executable = function()
+        return 0
+      end
+      assert.matches("^info: .*dotnet tool install %-g dotnet%-gcdump", check())
+    end)
+
+    it("which is not where the config says is a warning in :checkhealth", function()
+      assert.equals("warn: capture.gcdump.cmd is not an executable: /no/such/gcdump", check("/no/such/gcdump"))
     end)
 
     it("which is there gives its version, or why it cannot, in :checkhealth", function()

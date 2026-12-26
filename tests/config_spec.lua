@@ -59,7 +59,7 @@ describe("setup", function()
     assert.matches("capture.output_dir", messages[1], 1, true)
     assert.matches("capture.gcdump.cmd", messages[2], 1, true)
     assert.matches("capture.gcdump.timeout", messages[3], 1, true)
-    for _, timeout in ipairs({ 0, "30" }) do
+    for _, timeout in ipairs({ 0, "30", 86401, math.huge }) do
       dc.setup({ capture = { gcdump = { timeout = timeout } } })
       assert.equals(30, dc.config.capture.gcdump.timeout)
     end

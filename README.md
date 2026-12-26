@@ -100,9 +100,9 @@ notification gives the full path of the file, `<name>_<pid>_<timestamp>.gcdump`.
   large: think twice before taking one in production.
 - **Mind where it goes.** By default that is Neovim's working directory, often a repository: add
   `*.gcdump` to `.gitignore`, or set `capture.output_dir`.
-- **Mind who gets it.** A GC dump has the names of your types and assemblies, with counts, sizes and
-  references. It does not have the values of the objects, such as the text of a string, unlike a full
-  memory dump.
+- **Mind who gets it.** A GC dump has the names of your types and the full paths of your
+  assemblies, which can hold a user name, with counts, sizes and references. It does not have the
+  values of the objects, such as the text of a string, unlike a full memory dump.
 - **To open it**, `dotnet-gcdump report FILE` prints the heap by type on any system; on Windows,
   Visual Studio and [PerfView](https://github.com/microsoft/perfview) open it, and Visual Studio also
   compares two of them.
@@ -112,7 +112,9 @@ notification gives the full path of the file, `<name>_<pid>_<timestamp>.gcdump`.
 - **One capture at a time for each process.** Detaching, or the end of the debug session, does not
   cancel it; `:DotnetCounters cancel` does, and so does leaving Neovim, which can take up to 10
   seconds. No partial file is left.
-- **Large heaps** can come out incomplete on runtimes before .NET 11, where events can be lost.
+- **Large heaps** can come out incomplete on runtimes before .NET 11, where events can be lost
+  and nothing tells. Past 10 million objects `dotnet-gcdump` leaves the rest out on any runtime, and
+  the notification says so.
 
 ## Configuration
 

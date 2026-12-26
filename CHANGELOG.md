@@ -16,7 +16,8 @@ commands may land in a minor release; they will always be listed here.
   and the result, a notification gives the path, and `:DotnetCounters cancel`
   cancels it. `capture.output_dir` sets the directory (the working directory by
   default), `capture.gcdump.timeout` the seconds before giving up and
-  `capture.gcdump.cmd` the executable; `:checkhealth` says whether it is found
+  `capture.gcdump.cmd` the executable; `:checkhealth` says whether it is found.
+  A dump that leaves objects out, past 10 million, is reported as incomplete
   ([#4](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/4)).
 - A process that has sent no data after ten refresh intervals says so in the
   panel, and in one notification, until its first data arrives. It is still

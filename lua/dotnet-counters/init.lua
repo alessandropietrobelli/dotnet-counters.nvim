@@ -80,6 +80,7 @@ end
 ---@field collector DotnetCountersCollector? nil once collection stopped
 ---@field owner integer? the nvim-dap session debugging it
 ---@field by_hand boolean? attached by hand before a session debugged it: kept when that ends
+---@field ended boolean? its collector ended because the process did: one with this pid now is another
 ---@field last_event integer uv.now() of the last event, or since when the next one is waited for
 ---@field longest_wait integer the longest time between two events so far, in ms
 
@@ -139,6 +140,7 @@ local function redraw()
         label = c.label,
         status = c.status,
         elapsed = capture.elapsed(c),
+        incomplete = c.incomplete,
         file = c.file,
         size = c.size,
         message = c.message,
@@ -397,7 +399,7 @@ local function attach(pid, name, owner)
     return
   end
   name = name or (existing and existing.name)
-  if not existing then
+  if not existing or existing.ended then
     -- An ended capture was of an earlier process with this pid
     capture.forget(pid)
   end
@@ -462,6 +464,7 @@ local function attach(pid, name, owner)
         failed(p, err)
       else
         p.view.status = "stopped"
+        p.ended = true
       end
       redraw()
     end,
@@ -594,12 +597,26 @@ local function paused(p)
   return p.view.status == "paused"
 end
 
-local CAPTURE_LEVELS = { cancelled = vim.log.levels.INFO, failed = vim.log.levels.ERROR }
+-- A day: the tools take more, but nobody wants to wait for the file
+local MAX_SECONDS = 24 * 60 * 60
+local SECONDS = ("a whole number of seconds from 1 to %d"):format(MAX_SECONDS)
+
+---@param seconds any
+---@return boolean
+local function valid_seconds(seconds)
+  return type(seconds) == "number" and seconds >= 1 and seconds <= MAX_SECONDS and seconds % 1 == 0
+end
 
 ---@param c DotnetCountersCapture
 local function captured(c)
-  local result = c.status == "done" and ("%s (%s)"):format(c.file, render.bytes(c.size)) or c.message or c.status
-  notify(("%s of %s (pid %d): %s"):format(c.label, c.name or "process", c.pid, result), CAPTURE_LEVELS[c.status])
+  local result, level = c.message or c.status, vim.log.levels.INFO
+  if c.status == "done" then
+    result = ("%s (%s)%s"):format(c.file, render.bytes(c.size), c.message and ", " .. c.message or "")
+    level = c.incomplete and vim.log.levels.WARN or level
+  elseif c.status == "failed" then
+    level = vim.log.levels.ERROR
+  end
+  notify(("%s of %s (pid %d): %s"):format(c.label, c.name or "process", c.pid, result), level)
 end
 
 --- Take a GC dump of the process shown, collected or not. It goes on if the process is detached
@@ -850,8 +867,7 @@ local function check_capture()
   check(c, "gcdump", "capture.gcdump", type(c.gcdump) == "table", "a table", default.gcdump)
   local g = c.gcdump
   check(g, "cmd", "capture.gcdump.cmd", path(g.cmd), "a path", nil)
-  local whole = type(g.timeout) == "number" and g.timeout >= 1 and g.timeout == math.floor(g.timeout)
-  check(g, "timeout", "capture.gcdump.timeout", whole, "a whole number of seconds", default.gcdump.timeout)
+  check(g, "timeout", "capture.gcdump.timeout", valid_seconds(g.timeout), SECONDS, default.gcdump.timeout)
 end
 
 ---@param opts DotnetCountersConfig?

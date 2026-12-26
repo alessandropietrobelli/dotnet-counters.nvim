@@ -51,6 +51,8 @@ function M.check()
   local gcdump = collector.find_cmd(config.capture.gcdump.cmd, "dotnet-gcdump")
   if gcdump then
     report("dotnet-gcdump", gcdump, health.info, health.warn)
+  elseif config.capture.gcdump.cmd then
+    health.warn(("capture.gcdump.cmd is not an executable: %s"):format(config.capture.gcdump.cmd))
   else
     health.info(
       "dotnet-gcdump not found (optional, for GC dumps): install it with `dotnet tool install -g dotnet-gcdump`"

@@ -249,6 +249,7 @@ end
 ---@field elapsed integer seconds
 ---@field file string
 ---@field size integer? bytes, when done
+---@field incomplete boolean? done, but something is missing: `message` says what
 ---@field message string? why it failed
 
 ---@class DotnetCountersBuildOpts
@@ -268,6 +269,9 @@ local function capture_line(b, c, width)
     text, hl = ("◌ %s… %d s"):format(c.label, c.elapsed), "DotnetCountersPaused"
   elseif c.status == "stopping" then
     text, hl = ("◌ %s: stopping…"):format(c.label), "DotnetCountersPaused"
+  elseif c.status == "done" and c.incomplete then
+    text = ("▲ %s %s, %s"):format(c.label, M.bytes(c.size), c.message)
+    hl = "DotnetCountersPaused"
   elseif c.status == "done" then
     text = ("✓ %s %s: %s"):format(c.label, M.bytes(c.size), vim.fs.basename(c.file))
     hl = "DotnetCountersRunning"
