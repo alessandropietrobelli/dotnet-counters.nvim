@@ -40,6 +40,29 @@ commands may land in a minor release; they will always be listed here.
   error; the process used to read "stopped" with no reason, as
   `dotnet-counters` exits with code 0
   ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- `:DotnetCounters attach` without a pid reports why `dotnet-counters ps`
+  failed, or that it did not answer within 15 seconds, instead of "No .NET
+  processes found"
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- Closing the panel when it is the last window leaves an empty window, instead
+  of a panel that stayed on screen and was no longer updated
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- `:edit` in the panel's window no longer replaces the panel ('winfixbuf'), and
+  after `:edit!` toggling opens the panel again instead of closing your file
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- The panel opens with debug sessions also when nvim-dap's `plugin/` files ran
+  before `setup()` without nvim-dap being loaded, and an nvim-dap that fails to
+  load is reported, here and by `:checkhealth`, instead of counting as not
+  installed
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- Without `setup()`, collectors no longer keep running after Neovim exits
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- `:checkhealth` reports a `dotnet-counters --version` that fails or times out,
+  instead of OK with version "?"
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- A `dotnet-counters` whose .NET runtime is missing is reported as such, instead
+  of with the download link alone
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
 
 ## [0.2.0] - 2026-11-14
 

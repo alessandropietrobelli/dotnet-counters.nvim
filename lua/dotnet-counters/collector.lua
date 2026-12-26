@@ -59,8 +59,13 @@ function M.failure(code, signal, output)
     local reported = ("\n" .. output):match("\n%[?[Ee][Rr][Rr][Oo][Rr][%]:]:?%s*([^\n]*%S)")
     return reported and vim.trim(reported)
   end
+  -- The .NET host, when the runtime the tool needs is missing: its last line is only a link
+  local msg = output:match("You must install or update %.NET[^\r\n]*")
+  if msg then
+    return msg
+  end
   -- "Error: ...", "[ERROR] ...": the word on its own, not inside a type name
-  local msg = output:match("%f[%a][Ee][Rr][Rr][Oo][Rr]%f[%A]%]?:?%s*([^\n]*%S)")
+  msg = output:match("%f[%a][Ee][Rr][Rr][Oo][Rr]%f[%A]%]?:?%s*([^\n]*%S)")
   if not msg then
     for inner in output:gmatch("%-%-%->%s*[%w%.`]+:%s*([^\n]*%S)") do
       msg = inner

@@ -81,6 +81,20 @@ local idle_timer
 
 local uv = vim.uv or vim.loop
 
+-- A collector left running keeps the process's EventPipe session, and the next attach to it
+-- fails with "concurrent sessions". Registered here, not in setup(): the command works without it
+vim.api.nvim_create_autocmd("VimLeavePre", {
+  group = vim.api.nvim_create_augroup("dotnet-counters", { clear = true }),
+  callback = function()
+    for _, p in ipairs(processes) do
+      if p.collector then
+        p.collector:stop(true)
+        p.collector = nil
+      end
+    end
+  end,
+})
+
 ---@param pid integer
 ---@return DotnetCountersProcess?, integer?
 local function find(pid)
@@ -473,14 +487,31 @@ function M.reset()
   reset()
 end
 
+-- How long `dotnet-counters ps` has to answer, in ms
+M.ps_timeout = 15000
+
 --- Pick a running .NET process (from `dotnet-counters ps`) and attach to it.
 function M.pick()
   local cmd = find_cmd()
   if not cmd then
     return
   end
-  vim.system({ cmd, "ps" }, { text = true }, function(result)
+  local function fail(reason)
+    notify("Could not list the .NET processes: " .. reason, vim.log.levels.ERROR)
+  end
+  local done = false
+  local ok, proc = pcall(vim.system, { cmd, "ps" }, { text = true }, function(result)
     vim.schedule(function()
+      if done then
+        return
+      end
+      done = true
+      local output = (result.stdout or "") .. "\n" .. (result.stderr or "")
+      local err = collector.failure(result.code, result.signal or 0, output)
+      if err then
+        fail(err)
+        return
+      end
       local items = {}
       for line in (result.stdout or ""):gmatch("[^\n]+") do
         local pid, pname, path = line:match("^%s*(%d+)%s+(%S+)%s*(.*)$")
@@ -506,15 +537,77 @@ function M.pick()
       end)
     end)
   end)
+  if not ok then
+    fail(tostring(proc))
+    return
+  end
+  vim.defer_fn(function()
+    if done then
+      return
+    end
+    done = true
+    proc:kill("sigkill")
+    fail(("`dotnet-counters ps` did not answer in %g s"):format(M.ps_timeout / 1000))
+  end, M.ps_timeout)
 end
 
 local dap_hooked = false
+local dap_watched = false
+local dap_reported = false
+---@type string?
+local dap_error
+
+--- nvim-dap, loading it if needed. Without it, err says why loading failed, and is nil when it
+--- is not installed.
+---@return table? dap, string? err
+function M.load_dap()
+  local ok, dap = pcall(require, "dap")
+  if ok then
+    return dap
+  end
+  if tostring(dap):find("^module 'dap' not found") then
+    return nil
+  end
+  -- Requiring it again only says "previous error loading module": keep the first one
+  dap_error = dap_error or tostring(dap)
+  return nil, dap_error
+end
+
+--- Hook into nvim-dap when something first requires it. Its plugin/ files can have run already
+--- without loading it, so no event tells.
+local function watch_dap()
+  if dap_watched then
+    return
+  end
+  dap_watched = true
+  -- A searcher that finds nothing: it only sees the name go by
+  table.insert(package.loaders, 1, function(name)
+    if name == "dap" then
+      vim.schedule(function()
+        -- Still nil when not installed; requiring it then would come back here, for ever
+        if package.loaded["dap"] then
+          M.hook_dap()
+        end
+      end)
+    end
+  end)
+end
 
 --- Hook into nvim-dap: each .NET debuggee is collected from when it starts, shows paused at a
 --- breakpoint, and stops being collected when its session ends.
 function M.hook_dap()
-  local ok, dap = pcall(require, "dap")
-  if not ok or dap_hooked then
+  if dap_hooked then
+    return
+  end
+  local dap, load_err = M.load_dap()
+  if not dap then
+    if load_err and not dap_reported then
+      dap_reported = true
+      notify(
+        "nvim-dap failed to load, so the panel will not open with debug sessions: " .. load_err,
+        vim.log.levels.ERROR
+      )
+    end
     return
   end
   dap_hooked = true
@@ -632,30 +725,11 @@ function M.setup(opts)
       custom.max_tag_sets = M.default_config.custom.max_tag_sets
     end
   end
-  -- A collector left running keeps the process's EventPipe session, and the next attach to it
-  -- fails with "concurrent sessions"
-  vim.api.nvim_create_autocmd("VimLeavePre", {
-    group = vim.api.nvim_create_augroup("dotnet-counters", { clear = true }),
-    callback = function()
-      for _, p in ipairs(processes) do
-        if p.collector then
-          p.collector:stop(true)
-          p.collector = nil
-        end
-      end
-    end,
-  })
   if package.loaded["dap"] then
     M.hook_dap()
   else
     -- nvim-dap is usually lazy-loaded: hook in as soon as it is
-    vim.api.nvim_create_autocmd("SourcePost", {
-      pattern = "*/nvim-dap/plugin/dap.lua",
-      once = true,
-      callback = function()
-        vim.schedule(M.hook_dap)
-      end,
-    })
+    watch_dap()
   end
 end
 

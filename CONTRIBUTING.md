@@ -54,7 +54,7 @@ nvim --headless -u tests/minimal_init.lua \
 
 The suite needs [plenary.nvim](https://github.com/nvim-lua/plenary.nvim): clone it into `deps/`, or it
 is picked up from lazy.nvim's install directory. CI additionally loads every module and runs the
-suite against Neovim stable and nightly.
+suite against Neovim 0.10.4, stable and nightly.
 
 Keep `README.md` in sync when you change behaviour, commands or configuration defaults — the
 `setup()` block there mirrors `default_config` in `lua/dotnet-counters/init.lua`.

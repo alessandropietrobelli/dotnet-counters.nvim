@@ -31,9 +31,10 @@ end
 define_highlights()
 vim.api.nvim_create_autocmd("ColorScheme", { callback = define_highlights })
 
+--- Whether the panel is on screen: its window can have been given another buffer (`:edit!`).
 ---@return boolean
 function M.is_open()
-  return win ~= nil and vim.api.nvim_win_is_valid(win)
+  return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf
 end
 
 ---@param on_reset fun()
@@ -72,8 +73,11 @@ function M.open(opts, on_reset, on_next)
   local previous = vim.api.nvim_get_current_win()
   vim.cmd((opts.position == "left" and "topleft" or "botright") .. " vertical " .. opts.width .. "split")
   win = vim.api.nvim_get_current_win()
+  -- Local to the panel in this window: another buffer put there gets the usual options back
+  local wo = vim.wo[win][0]
+  -- A split of a 'winfixbuf' window has it too
+  wo.winfixbuf = false
   vim.api.nvim_win_set_buf(win, ensure_buf(on_reset, on_next))
-  local wo = vim.wo[win]
   wo.number = false
   wo.relativenumber = false
   wo.signcolumn = "no"
@@ -83,6 +87,7 @@ function M.open(opts, on_reset, on_next)
   wo.spell = false
   wo.list = false
   wo.winfixwidth = true
+  wo.winfixbuf = true
   wo.statuscolumn = ""
   -- Keep the cursor where the user was: the panel is for looking, not for editing
   if vim.api.nvim_win_is_valid(previous) then
@@ -91,9 +96,13 @@ function M.open(opts, on_reset, on_next)
 end
 
 function M.close()
-  if M.is_open() then
-    -- The last window of a tab cannot be closed; leave it alone in that case
-    pcall(vim.api.nvim_win_close, win, true)
+  if M.is_open() and not pcall(vim.api.nvim_win_close, win, true) then
+    -- The last window cannot be closed: leave an empty buffer in it instead
+    local wo = vim.wo[win][0]
+    wo.winfixbuf = false
+    -- Unlike the others, this one stays when the buffer changes
+    wo.winfixwidth = false
+    vim.api.nvim_win_set_buf(win, vim.api.nvim_create_buf(true, false))
   end
   win = nil
 end
