@@ -11,6 +11,15 @@ commands may land in a minor release; they will always be listed here.
 
 ### Added
 
+- `T` in the panel and `:DotnetCounters trace [seconds]` trace the process shown
+  with `dotnet-trace`, an optional tool. The panel shows the time elapsed and the
+  total. `:DotnetCounters cancel` stops a trace early and keeps its file, unlike
+  that of a GC dump; it can take long for a large app, and a second one forces
+  it, losing the file. A trace that misses its end, as the process was killed, is
+  reported as incomplete. `capture.trace.duration` sets the seconds (30),
+  `capture.trace.format` `"NetTrace"` or `"Speedscope"`, and `capture.trace.cmd`
+  the executable; `:checkhealth` says whether it is found
+  ([#4](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/4)).
 - `D` in the panel and `:DotnetCounters gcdump` take a GC dump of the process
   shown with `dotnet-gcdump`, an optional tool. The panel shows the time elapsed
   and the result, a notification gives the path, and `:DotnetCounters cancel`

@@ -45,6 +45,7 @@ renders the panel once per sample.
 - Neovim 0.10+
 - `dotnet-counters`: `dotnet tool install -g dotnet-counters`
 - `dotnet-gcdump`: `dotnet tool install -g dotnet-gcdump` — optional, for [GC dumps](#gc-dumps)
+- `dotnet-trace`: `dotnet tool install -g dotnet-trace` — optional, for [traces](#traces)
 - [nvim-dap](https://github.com/mfussenegger/nvim-dap) with a .NET adapter (netcoredbg) for the
   automatic panel — optional, `:DotnetCounters attach` works without it
 
@@ -79,14 +80,16 @@ With [lazy.nvim](https://github.com/folke/lazy.nvim):
 | `:DotnetCounters detach all` | Stop collecting from every process |
 | `:DotnetCounters reset` | Clear history, peaks and totals of the process shown |
 | `:DotnetCounters gcdump` | Take a GC dump of the process shown |
-| `:DotnetCounters cancel` | Cancel the capture of the process shown, or those of processes that have left the list |
+| `:DotnetCounters trace [seconds]` | Trace the process shown, for `capture.trace.duration` seconds by default |
+| `:DotnetCounters cancel` | Stop the capture of the process shown, or those of processes that have left the list: a GC dump is cancelled, a trace keeps its file, unless a second one forces it |
 | `:DotnetCounters open` / `close` | Open or close the panel |
 
 In the panel, `q` closes it, `r` resets the history of the process shown, `D` takes a GC dump of it,
-and `<Tab>` / `<S-Tab>` show the next or previous process. Processes that stopped leave the list
-when another one starts being collected. A process you attached by hand stays collected when a debug
-session that attached to it ends. The panel's window keeps to the panel (`winfixbuf`): `:edit` there
-fails instead of replacing it. If it is the last window, closing the panel leaves it empty.
+`T` traces it, and `<Tab>` / `<S-Tab>` show the next or previous process. Processes that stopped
+leave the list when another one starts being collected. A process you attached by hand stays
+collected when a debug session that attached to it ends. The panel's window keeps to the panel
+(`winfixbuf`): `:edit` there fails instead of replacing it. If it is the last window, closing the
+panel leaves it empty.
 
 ### GC dumps
 
@@ -116,6 +119,45 @@ notification gives the full path of the file, `<name>_<pid>_<timestamp>.gcdump`.
   and nothing tells. Past 10 million objects `dotnet-gcdump` leaves the rest out on any runtime, and
   the notification says so.
 
+### Traces
+
+When an app is slow, `T` in the panel (or `:DotnetCounters trace [seconds]`) traces the process shown
+with [`dotnet-trace`](https://learn.microsoft.com/dotnet/core/diagnostics/dotnet-trace): the stacks
+of its .NET threads, sampled about 1000 times a second, and the events of the runtime, such as
+collections, exceptions and compiled methods. It works while the counters are being collected. The
+panel shows the time elapsed and the total, 30 seconds unless you give another number or set
+`capture.trace.duration`, and then the result; a notification gives the full path of the file,
+`<name>_<pid>_<timestamp>.nettrace`.
+
+- **`:DotnetCounters cancel` stops it early and keeps the file**, unlike that of a GC dump: a
+  shorter trace can still be read. Stopping can take long for a large app, as the runtime first sends
+  the names of all its methods; after a minute without an answer the tool is killed. A second
+  `:DotnetCounters cancel` kills it at once: the file is lost, unless the trace was already complete
+  and only being converted or checked.
+- **Leaving Neovim** stops it too, but waits only up to 10 seconds: a trace that is not complete by
+  then is removed.
+- **To open it**, Visual Studio and [PerfView](https://github.com/microsoft/perfview) on Windows,
+  also for a trace taken on another system. `dotnet-trace report FILE topN` prints the methods that
+  were longest on the stack, on any system.
+- **With `format = "Speedscope"`** the trace is also converted to a `.speedscope.json` next to the
+  `.nettrace`. Open it on any system at [speedscope.app](https://www.speedscope.app), which reads
+  the file in the browser and uploads nothing. If the conversion fails, the notification says why and
+  the `.nettrace` is kept.
+- **It is wall clock time, not CPU time**: a thread that sleeps or waits is sampled too.
+- **Mind who gets it.** A trace has the command line of the process with its arguments, the messages
+  of the exceptions thrown meanwhile, file paths and the names of your methods: any of them can hold
+  a password or personal data. A converted one has the command line too. By default they go to
+  Neovim's working directory: add `*.nettrace` and `*.speedscope.json` to `.gitignore`, or set
+  `capture.output_dir`.
+- **If the process ends** the trace ends with it, and is kept, also while it is stopping. If it was
+  killed the end of the file is missing, and the notification says that it is incomplete: `dotnet-trace report` cannot read it,
+  while PerfView can try with `/ContinueOnError`.
+- **A process paused in the debugger** cannot be traced: continue it first. If it is still paused two
+  minutes after the trace should have ended, the tool is killed and its file, which cannot be read,
+  removed. If it was paused in the last moments of the trace, only a second `:DotnetCounters cancel`
+  kills it.
+- **One capture at a time for each process**, GC dump or trace.
+
 ## Configuration
 
 Defaults:
@@ -141,7 +183,8 @@ require("dotnet-counters").setup({
     -- Instruments that get a full graph instead of a line, e.g. { "orders.processed" }
     graphs = {},
   },
-  -- Files captured from the process shown with `D` in the panel, or :DotnetCounters gcdump
+  -- Files captured from the process shown: GC dumps with `D` in the panel or :DotnetCounters
+  -- gcdump, traces with `T` or :DotnetCounters trace
   capture = {
     -- Where they go, created if missing; nil is the working directory at that moment
     output_dir = nil,
@@ -150,6 +193,14 @@ require("dotnet-counters").setup({
       cmd = nil,
       -- Seconds before giving up; a large heap can need more
       timeout = 30,
+    },
+    trace = {
+      -- dotnet-trace executable; nil looks in PATH and then ~/.dotnet/tools
+      cmd = nil,
+      -- Seconds it lasts, unless :DotnetCounters trace is given others
+      duration = 30,
+      -- "NetTrace", or "Speedscope" to also convert it for https://www.speedscope.app
+      format = "NetTrace",
     },
   },
   dap = {
@@ -278,8 +329,8 @@ Two more plugins for .NET in Neovim, by the same author:
 
 dotnet-counters.nvim is an independent project. It is not affiliated with, endorsed or sponsored by
 Microsoft or the .NET Foundation. It runs Microsoft's `dotnet-counters` tool, whose name it takes to
-say what it works with, and `dotnet-gcdump`; .NET and ASP.NET Core are trademarks of their
-respective owners.
+say what it works with, and also `dotnet-gcdump` and `dotnet-trace`; .NET and ASP.NET Core are
+trademarks of their respective owners.
 
 ## License
 

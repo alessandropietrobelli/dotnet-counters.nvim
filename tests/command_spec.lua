@@ -21,6 +21,7 @@ describe(":DotnetCounters", function()
       reset = record("reset"),
       gcdump = record("gcdump"),
       cancel = record("cancel"),
+      trace = record("trace"),
     }
     vim.notify = function(msg)
       table.insert(notified, msg)
@@ -43,6 +44,8 @@ describe(":DotnetCounters", function()
     vim.cmd("DotnetCounters attach")
     vim.cmd("DotnetCounters gcdump")
     vim.cmd("DotnetCounters cancel")
+    vim.cmd("DotnetCounters trace")
+    vim.cmd("DotnetCounters trace 5")
     vim.cmd("DotnetCounters")
     assert.same({
       { "detach_all" },
@@ -53,6 +56,8 @@ describe(":DotnetCounters", function()
       { "pick" },
       { "gcdump" },
       { "cancel" },
+      { "trace" },
+      { "trace", 5 },
       { "toggle" },
     }, calls)
   end)
@@ -62,6 +67,15 @@ describe(":DotnetCounters", function()
     vim.cmd("DotnetCounters attach 12a4")
     assert.same({}, calls)
     assert.same({ "Usage: :DotnetCounters detach [all]", "Not a pid: 12a4" }, notified)
+  end)
+
+  it("takes nothing but whole seconds for a trace", function()
+    for _, args in ipairs({ "x", "1.5", "-1", "0x10", "1e3", "5 6" }) do
+      notified = {}
+      vim.cmd("DotnetCounters trace " .. args)
+      assert.same({ "Usage: :DotnetCounters trace [seconds]" }, notified)
+    end
+    assert.same({}, calls)
   end)
 
   it("completes the subcommands, and all after detach", function()

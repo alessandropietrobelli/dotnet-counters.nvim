@@ -47,16 +47,23 @@ function M.check()
     health.error("dotnet-counters not found", { "Install it with `dotnet tool install -g dotnet-counters`" })
   end
 
-  -- Optional: only needed to take GC dumps
-  local gcdump = collector.find_cmd(config.capture.gcdump.cmd, "dotnet-gcdump")
-  if gcdump then
-    report("dotnet-gcdump", gcdump, health.info, health.warn)
-  elseif config.capture.gcdump.cmd then
-    health.warn(("capture.gcdump.cmd is not an executable: %s"):format(config.capture.gcdump.cmd))
-  else
-    health.info(
-      "dotnet-gcdump not found (optional, for GC dumps): install it with `dotnet tool install -g dotnet-gcdump`"
-    )
+  -- Optional: only needed to capture the process
+  for _, kind in ipairs({ "gcdump", "trace" }) do
+    local tool = require("dotnet-counters.capture").tools[kind]
+    local found = collector.find_cmd(config.capture[kind].cmd, tool.cmd)
+    if found then
+      report(tool.cmd, found, health.info, health.warn)
+    elseif config.capture[kind].cmd then
+      health.warn(("capture.%s.cmd is not an executable: %s"):format(kind, config.capture[kind].cmd))
+    else
+      health.info(
+        ("%s not found (optional, for %ss): install it with `dotnet tool install -g %s`"):format(
+          tool.cmd,
+          tool.noun,
+          tool.cmd
+        )
+      )
+    end
   end
 
   local dap, dap_error = require("dotnet-counters").load_dap()

@@ -207,6 +207,19 @@ describe("panel content", function()
     end
   end)
 
+  it("shows how long a trace lasts, and what an incomplete one lacks", function()
+    local c = { label = "Trace", status = "running", elapsed = 12, total = 30, file = "/a/b.nettrace", size = 2048 }
+    local view = { status = "running", pid = 1, name = "Api", capture = c }
+    local function line()
+      return render.build(metrics.new(10), view, { width = 40, graph_height = 2 })[3].text
+    end
+    assert.equals("◌ Trace… 12 / 30 s", line())
+    c.status = "done"
+    assert.equals("✓ Trace 2.0 KB: b.nettrace", line())
+    c.incomplete, c.message = true, "it may be incomplete"
+    assert.equals("▲ Trace 2.0 KB, it may be incomplete", line())
+  end)
+
   it("keeps the header inside a narrow panel, the key hint going first", function()
     local view = {
       status = "error",

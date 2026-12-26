@@ -98,7 +98,7 @@ in the diff. Close the issue in the last line, as `Closes #41`.
 |---|---|
 | `lua/dotnet-counters/init.lua` | `setup`, configuration, attach/detach, the nvim-dap hooks |
 | `lua/dotnet-counters/collector.lua` | runs `dotnet-counters collect`, tails its output file, rotates it |
-| `lua/dotnet-counters/capture.lua` | runs the tools that capture a process to a file, such as `dotnet-gcdump`; knows nothing of the process list |
+| `lua/dotnet-counters/capture.lua` | runs the tools that capture a process to a file, `dotnet-gcdump` and `dotnet-trace`; knows nothing of the process list |
 | `lua/dotnet-counters/parser.lua` | cuts complete events out of the JSON while it is still being written |
 | `lua/dotnet-counters/metrics.lua` | maps .NET 8 and .NET 9+ counters onto one set of metrics; ticks, history, totals |
 | `lua/dotnet-counters/render.lua` | panel lines, graphs and highlights — pure, no window access |
