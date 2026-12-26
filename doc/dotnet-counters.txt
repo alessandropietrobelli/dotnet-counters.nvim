@@ -113,7 +113,9 @@ With lazy.nvim <https://github.com/folke/lazy.nvim>:
 In the panel, `q` closes it, `r` resets the history of the process shown, and
 `<Tab>` / `<S-Tab>` show the next or previous process. Processes that stopped
 leave the list when another one starts being collected. A process you attached
-by hand stays collected when a debug session that attached to it ends.
+by hand stays collected when a debug session that attached to it ends. The
+panel’s window keeps to the panel (`winfixbuf`): `:edit` there fails instead of
+replacing it. If it is the last window, closing the panel leaves it empty.
 
 
 ==============================================================================

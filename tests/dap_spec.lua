@@ -67,6 +67,7 @@ describe("nvim-dap hooks", function()
           end,
         }
       end,
+      leave = function() end,
     }
     package.loaded["dotnet-counters.panel"] = {
       open = function(_, _, next)
