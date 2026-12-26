@@ -236,6 +236,7 @@ end
 ---@field status "starting"|"running"|"paused"|"stopped"|"error"
 ---@field message string?
 ---@field waiting number? seconds without any data, once they are too many
+---@field received boolean? whether any data came; "running" does not tell, the debugger sets it too
 ---@field others {pid: integer, name: string?, status: string}[]? the other processes listed
 ---@field index integer? position of this process among all of them
 ---@field count integer? number of processes
@@ -298,6 +299,9 @@ function M.build(state, view, opts)
   if view.message then
     b:add({ { M.fit(view.message, width), "DotnetCountersMuted" } })
   end
+  if view.waiting and view.received then
+    b:add({ { M.fit(("No new data for %g s, still waiting."):format(view.waiting), width), "DotnetCountersPaused" } })
+  end
   -- The other processes listed (collecting or stopped), one line each
   for _, other in ipairs(view.others or {}) do
     local icon = status_icon[other.status] or ""
@@ -307,7 +311,7 @@ function M.build(state, view, opts)
   b:blank()
 
   if state.samples == 0 then
-    if view.waiting then
+    if view.waiting and not view.received then
       b:add({ { M.fit(("Nothing has arrived yet after %g s."):format(view.waiting), width), "DotnetCountersPaused" } })
       b:add({ { M.fit("Still waiting: with few counters the first", width), "DotnetCountersMuted" } })
       b:add({ { M.fit("data can take longer.", width), "DotnetCountersMuted" } })

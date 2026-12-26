@@ -152,6 +152,23 @@ describe("panel content", function()
     assert.is_nil(text({ status = "starting" }, 46):find("Nothing", 1, true))
   end)
 
+  it("says that data stopped arriving, above the last data", function()
+    local state = metrics.new(10)
+    state:add({
+      { provider = "System.Runtime", name = "Working Set (MB)", tags = "", value = 5, timestamp = "" },
+    })
+    state:commit()
+    local view = { status = "running", waiting = 10, received = true }
+    local lines = render.build(state, view, { width = 46, graph_height = 2 })
+    assert.are.equal("No new data for 10 s, still waiting.", lines[3].text)
+    assert.truthy(vim.iter(lines):any(function(line)
+      return line.text:find("Working set", 1, true)
+    end))
+    -- After a reset there is no data to show, but some did arrive
+    lines = render.build(metrics.new(10), view, { width = 46, graph_height = 2 })
+    assert.are.equal("No data", lines[#lines].text)
+  end)
+
   it("lists the other processes under the header, inside the panel", function()
     local lines = render.build(metrics.new(10), {
       status = "running",

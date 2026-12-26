@@ -67,9 +67,8 @@ end
 ---@field collector DotnetCountersCollector? nil once collection stopped
 ---@field owner integer? the nvim-dap session debugging it
 ---@field by_hand boolean? attached by hand before a session debugged it: kept when that ends
----@field last_event integer uv.now() of the last event
----@field received boolean whether any event came; "running" does not tell, the debugger sets it too
----@field waiting_since integer uv.now() when the wait for the first event started, or started over
+---@field last_event integer uv.now() of the last event, or since when the next one is waited for
+---@field longest_wait integer the longest time between two events so far, in ms
 
 -- Every process collected, or stopped but still on screen, in the order they were attached.
 -- One `dotnet-counters collect` runs for each, as it takes a single process. The panel shows one of them, `shown`.
@@ -161,27 +160,27 @@ end
 -- Refresh intervals without any data after which the panel says so
 local QUIET_INTERVALS = 10
 
---- Say, once, that a process has sent nothing yet. Not a failure: `dotnet-counters` writes in
---- blocks, and with few counters filling the first one takes longer.
+--- Say, once, that a process sends nothing: none yet, or no more, as after a restart of
+--- `dotnet-counters` that did not work or when its file is gone. Not a failure by itself: it writes
+--- in blocks, and with few counters filling one takes longer.
 ---@param p DotnetCountersProcess
 local function check_waiting(p)
   -- A process the debugger has paused sends nothing
-  if p.received or p.view.waiting or p.view.status == "paused" then
+  if p.view.waiting or p.view.status == "paused" then
     return
   end
   local limit = M.config.refresh_interval * QUIET_INTERVALS
-  if uv.now() - p.waiting_since < limit * 1000 then
+  if p.view.received then
+    -- Its blocks may always take that long
+    limit = math.max(limit, math.ceil(2 * p.longest_wait / 1000))
+  end
+  if uv.now() - p.last_event < limit * 1000 then
     return
   end
   p.view.waiting = limit
-  notify(
-    ("%s (pid %d): no data after %g s, still waiting. With few counters the first data can take longer."):format(
-      p.name or "process",
-      p.pid,
-      limit
-    ),
-    vim.log.levels.WARN
-  )
+  local msg = p.view.received and "no new data for %g s, still waiting."
+    or "no data after %g s, still waiting. With few counters the first data can take longer."
+  notify(("%s (pid %d): " .. msg):format(p.name or "process", p.pid, limit), vim.log.levels.WARN)
   redraw_if_shown(p)
 end
 
@@ -189,7 +188,7 @@ end
 ---@param p DotnetCountersProcess
 local function resumed(p)
   p.view.status = "running"
-  p.waiting_since = uv.now()
+  p.last_event = uv.now()
 end
 
 -- A tick is only committed when the next one starts. When a process is paused the next one
@@ -368,8 +367,7 @@ local function attach(pid, name, owner)
     owner = owner or (existing and existing.owner),
     by_hand = existing and existing.by_hand,
     last_event = uv.now(),
-    received = false,
-    waiting_since = uv.now(),
+    longest_wait = 0,
   }
 
   local this
@@ -389,9 +387,14 @@ local function attach(pid, name, owner)
         end
         return
       end
+      -- A pause is not a wait
+      if p.view.status ~= "paused" then
+        p.longest_wait = math.max(p.longest_wait, uv.now() - p.last_event)
+      end
       p.last_event = uv.now()
-      local first = not p.received
-      p.received = true
+      -- The panel says so, whatever the status
+      local was_waiting = not p.view.received or p.view.waiting ~= nil
+      p.view.received = true
       p.view.waiting = nil
       -- The last samples of a collector being replaced were taken before a pause: still paused
       local changed = not final and (p.view.status == "starting" or p.view.status == "paused")
@@ -400,7 +403,7 @@ local function attach(pid, name, owner)
       end
       -- Samples redraw only the process shown; a new status also shows in the others' header
       local committed = p.state:add(events)
-      if changed or (p == shown and (committed or first)) then
+      if changed or (p == shown and (committed or was_waiting)) then
         redraw()
       end
     end,

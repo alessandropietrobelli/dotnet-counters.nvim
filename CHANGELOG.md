@@ -16,6 +16,10 @@ commands may land in a minor release; they will always be listed here.
   waited for: with few counters `dotnet-counters` takes longer to write. Time
   paused in the debugger does not count
   ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- A process whose data stops arriving says so too, instead of only reading
+  "running": after ten refresh intervals, or twice the longest wait so far if
+  that is more
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
 
 ### Fixed
 

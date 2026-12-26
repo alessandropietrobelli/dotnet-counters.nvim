@@ -15,7 +15,7 @@ describe("collector", function()
   local real = {}
   -- Processes spawned, timers pending, values and exits passed on, in order
   local procs, timers, values, finals, exits
-  local target_gone, spawn_error, c
+  local target_gone, kill_error, spawn_error, c
 
   local function append(proc, text)
     local fd = assert(io.open(proc.file, "a"))
@@ -41,7 +41,7 @@ describe("collector", function()
 
   before_each(function()
     procs, timers, values, finals, exits = {}, {}, {}, {}, {}
-    target_gone, spawn_error = false, nil
+    target_gone, kill_error, spawn_error = false, nil, nil
     real = {
       system = vim.system,
       defer_fn = vim.defer_fn,
@@ -62,6 +62,8 @@ describe("collector", function()
       assert.are.same({ PID, 0 }, { pid, signal })
       if target_gone then
         return nil, "ESRCH: no such process", "ESRCH"
+      elseif kill_error then
+        return nil, kill_error, kill_error
       end
       return 0
     end
@@ -216,12 +218,58 @@ describe("collector", function()
     procs[1]:exit(0, 2)
     procs[2]:exit(0, 0, TAKEN)
     assert.are.same({}, exits)
-    fire()
+    -- The rotation's timer, and the delay before the next attempt
+    assert.are.same({ 5000, 500 }, fire())
     assert.are.equal(3, #procs)
     append(procs[3], event(3))
     c:poll()
     assert.are.same({ 1, 2, 3 }, values)
     assert.are.same({}, exits)
+  end)
+
+  it("knows the older words for a session that is taken", function()
+    rotate()
+    procs[1]:exit(0, 2)
+    procs[2]:exit(1, 0, "Error: Concurrent sessions are not supported.\n")
+    fire()
+    assert.are.equal(3, #procs)
+    assert.are.same({}, exits)
+  end)
+
+  it("reports the failure of a new process that had sent data", function()
+    rotate()
+    procs[1]:exit(0, 2)
+    append(procs[2], event(3))
+    procs[2]:exit(0, 0, TAKEN)
+    assert.are.same({ "Another metrics collection session is already in progress for the target process." }, exits)
+    assert.are.equal(2, #procs)
+  end)
+
+  it("reports that failure also when the target process is gone", function()
+    rotate()
+    procs[1]:exit(0, 2)
+    append(procs[2], event(3))
+    target_gone = true
+    procs[2]:exit(1, 0, "Error: boom\n")
+    assert.are.same({ "boom" }, exits)
+  end)
+
+  it("starts again for a process it may not signal", function()
+    rotate()
+    kill_error = "EPERM"
+    procs[1]:exit(0, 2)
+    assert.are.equal(2, #procs)
+    assert.are.same({}, exits)
+  end)
+
+  it("does not signal a process that has exited but was not heard of yet", function()
+    append(procs[1], event(1) .. event(2))
+    procs[1].closed = true
+    c:poll()
+    fire()
+    assert.are.same({}, procs[1].signals)
+    procs[1]:exit(0, 0)
+    assert.are.equal(2, #procs)
   end)
 
   it("gives up when the session stays taken", function()
