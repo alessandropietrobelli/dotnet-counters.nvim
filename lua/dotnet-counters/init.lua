@@ -698,16 +698,28 @@ function M.trace(seconds)
   take("trace", seconds or opts.duration, opts.format)
 end
 
+---@param pid integer
+---@return boolean cancelled false when there is no capture of it
+local function cancel(pid)
+  local cancelled, warning = capture.cancel(pid)
+  if warning then
+    local c = capture.last(pid)
+    notify(("%s of %s (pid %d): %s"):format(c.label, c.name or "process", pid, warning))
+  end
+  return cancelled
+end
+
 --- Stop the capture of the process shown or, if it has none, those of processes that have left the
---- list, which can no longer be shown. A GC dump is cancelled; a trace keeps what it has so far.
+--- list, which can no longer be shown. A GC dump is cancelled; a trace keeps what it has so far,
+--- unless a second call forces it.
 function M.cancel()
-  if shown and capture.cancel(shown.pid) then
+  if shown and cancel(shown.pid) then
     return
   end
   local cancelled = false
   for _, pid in ipairs(capture.pids()) do
     if not find(pid) then
-      cancelled = capture.cancel(pid) or cancelled
+      cancelled = cancel(pid) or cancelled
     end
   end
   if not cancelled then

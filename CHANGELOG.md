@@ -14,7 +14,8 @@ commands may land in a minor release; they will always be listed here.
 - `T` in the panel and `:DotnetCounters trace [seconds]` trace the process shown
   with `dotnet-trace`, an optional tool. The panel shows the time elapsed and the
   total. `:DotnetCounters cancel` stops a trace early and keeps its file, unlike
-  that of a GC dump. A trace that misses its end, as the process was killed, is
+  that of a GC dump; it can take long for a large app, and a second one forces
+  it, losing the file. A trace that misses its end, as the process was killed, is
   reported as incomplete. `capture.trace.duration` sets the seconds (30),
   `capture.trace.format` `"NetTrace"` or `"Speedscope"`, and `capture.trace.cmd`
   the executable; `:checkhealth` says whether it is found

@@ -81,7 +81,7 @@ With [lazy.nvim](https://github.com/folke/lazy.nvim):
 | `:DotnetCounters reset` | Clear history, peaks and totals of the process shown |
 | `:DotnetCounters gcdump` | Take a GC dump of the process shown |
 | `:DotnetCounters trace [seconds]` | Trace the process shown, for `capture.trace.duration` seconds by default |
-| `:DotnetCounters cancel` | Stop the capture of the process shown, or those of processes that have left the list: a GC dump is cancelled, a trace keeps its file |
+| `:DotnetCounters cancel` | Stop the capture of the process shown, or those of processes that have left the list: a GC dump is cancelled, a trace keeps its file, unless a second one forces it |
 | `:DotnetCounters open` / `close` | Open or close the panel |
 
 In the panel, `q` closes it, `r` resets the history of the process shown, `D` takes a GC dump of it,
@@ -130,26 +130,32 @@ panel shows the time elapsed and the total, 30 seconds unless you give another n
 `<name>_<pid>_<timestamp>.nettrace`.
 
 - **`:DotnetCounters cancel` stops it early and keeps the file**, unlike that of a GC dump: a
-  shorter trace can still be read. Leaving Neovim does the same, waiting up to 10 seconds; a trace that is
-  not complete by then is removed.
+  shorter trace can still be read. Stopping can take long for a large app, as the runtime first sends
+  the names of all its methods; after a minute without an answer the tool is killed. A second
+  `:DotnetCounters cancel` kills it at once: the file is lost, unless the trace was already complete
+  and only being converted or checked.
+- **Leaving Neovim** stops it too, but waits only up to 10 seconds: a trace that is not complete by
+  then is removed.
 - **To open it**, Visual Studio and [PerfView](https://github.com/microsoft/perfview) on Windows,
   also for a trace taken on another system. `dotnet-trace report FILE topN` prints the methods that
   were longest on the stack, on any system.
 - **With `format = "Speedscope"`** the trace is also converted to a `.speedscope.json` next to the
   `.nettrace`. Open it on any system at [speedscope.app](https://www.speedscope.app), which reads
-  the file in the browser and uploads nothing.
+  the file in the browser and uploads nothing. If the conversion fails, the notification says why and
+  the `.nettrace` is kept.
 - **It is wall clock time, not CPU time**: a thread that sleeps or waits is sampled too.
 - **Mind who gets it.** A trace has the command line of the process with its arguments, the messages
   of the exceptions thrown meanwhile, file paths and the names of your methods: any of them can hold
   a password or personal data. A converted one has the command line too. By default they go to
   Neovim's working directory: add `*.nettrace` and `*.speedscope.json` to `.gitignore`, or set
   `capture.output_dir`.
-- **If the process ends** the trace ends with it, and is kept. If it was killed the end of the file
-  is missing, and the notification says that it is incomplete: `dotnet-trace report` cannot read it,
+- **If the process ends** the trace ends with it, and is kept, also while it is stopping. If it was
+  killed the end of the file is missing, and the notification says that it is incomplete: `dotnet-trace report` cannot read it,
   while PerfView can try with `/ContinueOnError`.
-- **A process paused in the debugger** cannot be traced: continue it first. If it is still paused 30
-  seconds after the trace should have ended, the trace is stopped and its file, which cannot be
-  read, removed.
+- **A process paused in the debugger** cannot be traced: continue it first. If it is still paused two
+  minutes after the trace should have ended, the tool is killed and its file, which cannot be read,
+  removed. If it was paused in the last moments of the trace, only a second `:DotnetCounters cancel`
+  kills it.
 - **One capture at a time for each process**, GC dump or trace.
 
 ## Configuration

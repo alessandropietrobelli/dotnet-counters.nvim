@@ -9,8 +9,6 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 
--- Seconds it then has to exit after SIGINT, before SIGKILL
-M.kill_after = 5
 -- Seconds all of them have to exit after SIGINT when Neovim exits
 M.leave_timeout = 10
 -- Seconds `dotnet-trace report` has to read a trace whose process has ended
@@ -22,12 +20,15 @@ M.check_timeout = 60
 ---@field cmd string executable, also the name of its NuGet package
 ---@field ext string extension of the file
 ---@field grace integer seconds it has past its time before it is stopped
+---@field kill_after integer seconds it then has to exit after SIGINT, before SIGKILL
 ---@field args fun(pid: integer, file: string, opts: DotnetCountersCaptureOpts): string[]
+---@field stopping string? what it prints when it is the one to end the capture, not the process
 ---@field finishing string[]? what it prints once it is ending by itself, which can take long: from
----  then on it is neither interrupted nor killed
+---  then on it is killed only if a second cancel() asks for it
 ---@field written string? what it prints once the file is complete, though it may go on to convert it
 ---@field broken string? what it prints when it could not read all of the file
----@field check (fun(file: string): string[])? arguments that fail on a file that cannot be read
+---@field check (fun(file: string): string[])? arguments that read the whole file
+---@field truncated string? what that prints when the end of the file is missing
 ---@field keeps boolean? stopping it early leaves a good file
 ---@field converted table<string, string>? extension of the second file each format adds
 ---@field partial table<string, string>? what it prints when it left something out though it succeeds,
@@ -41,6 +42,7 @@ M.tools = {
     cmd = "dotnet-gcdump",
     ext = "gcdump",
     grace = 15,
+    kill_after = 5,
     args = function(pid, file, opts)
       -- Without -v it does not say why it failed
       return { "collect", "-v", "-p", tostring(pid), "-o", file, "-t", tostring(opts.timeout) }
@@ -54,7 +56,10 @@ M.tools = {
     noun = "trace",
     cmd = "dotnet-trace",
     ext = "nettrace",
-    grace = 30,
+    -- The runtime first sends what it knows of every method, longer the larger the app is, and the
+    -- tool prints nothing meanwhile
+    grace = 60,
+    kill_after = 60,
     args = function(pid, file, opts)
       local s = opts.timeout
       local duration = ("%02d:%02d:%02d:%02d"):format(
@@ -66,13 +71,15 @@ M.tools = {
       local args = { "collect", "-p", tostring(pid), "--duration", duration, "-o", file }
       return opts.format and vim.list_extend(args, { "--format", opts.format }) or args
     end,
-    -- It says "Stopping" only once the runtime has answered: never while the process is suspended
+    -- It says so only once the runtime has answered: never while the process is suspended
+    stopping = "Stopping the trace",
     finishing = { "Stopping the trace", "Trace completed", "Processing trace data" },
     written = "Trace completed",
     broken = "potentially broken trace",
     check = function(file)
       return { "report", file, "topN" }
     end,
+    truncated = "Read past end of stream",
     keeps = true,
     converted = { Speedscope = "speedscope.json" },
   },
@@ -103,6 +110,10 @@ M.tools = {
 ---@field private opts DotnetCountersCaptureOpts
 ---@field private started integer uv.now()
 ---@field private interrupted integer? uv.now() when it was sent SIGINT
+---@field private asked boolean? cancel() was called: again, it forces
+---@field private forced boolean?
+---@field private killed boolean? it was sent SIGKILL
+---@field private removed boolean? its file had something in it, but was not worth keeping
 ---@field private proc vim.SystemObj
 ---@field private exited vim.SystemCompleted?
 ---@field private timer uv.uv_timer_t?
@@ -145,8 +156,12 @@ function M.path(dir, name, pid, ext, second)
   return path .. "." .. ext, second and (path .. "." .. second)
 end
 
+-- The type of an exception, as .NET prints it before its message
+local EXCEPTION = "^[%w_%.`]*Exception:%s*"
+
 --- Why a tool failed, from what it printed: that it timed out or got no data, the "[Error] …" line,
---- without the exception's type, or else the first one on stderr that is not a warning.
+--- without the exception's type, or else the first one on stderr that is not a warning, nor about a
+--- runtime that lacks something the tool then does without.
 ---@param result vim.SystemCompleted
 ---@return string
 function M.failure(result)
@@ -162,11 +177,11 @@ function M.failure(result)
   end
   if msg then
     msg = msg:gsub("^Exception during gcdump:%s*", "")
-    return (msg:gsub("^[%w_%.`]+Exception:%s*", ""))
+    return (msg:gsub(EXCEPTION, ""))
   end
   for line in stderr:gmatch("[^\r\n]*%S") do
-    if not line:match("^%s*[Ww]arning:") then
-      return vim.trim(line)
+    if not line:match("^%s*[Ww]arning:") and not line:find("retrying with", 1, true) then
+      return (vim.trim(line):gsub(EXCEPTION, ""))
     end
   end
   if (result.signal or 0) ~= 0 then
@@ -180,6 +195,7 @@ end
 ---@param signal string
 local function kill(c, signal)
   if not c.exited and not c.proc:is_closing() then
+    c.killed = c.killed or signal == "sigkill"
     c.proc:kill(signal)
   end
 end
@@ -205,7 +221,7 @@ local function tick(c)
   if c.finishing then
     c.status = "stopping"
   elseif c.interrupted then
-    if now - c.interrupted >= M.kill_after * 1000 then
+    if now - c.interrupted >= c.tool.kill_after * 1000 then
       kill(c, "sigkill")
     end
   elseif now - c.started >= (c.opts.timeout + c.tool.grace) * 1000 then
@@ -223,21 +239,56 @@ local function size_of(file)
   return stat and stat.size > 0 and stat.size or nil
 end
 
---- Whether the tool wrote the whole file. If it did not, delete what there is of it. A trace that
---- could not be converted is still a trace.
+--- Delete the index of a trace, larger than it, that a conversion or a check leaves when it fails or
+--- is killed. It is written to the second name first.
+---@param c DotnetCountersCapture
+local function remove_index(c)
+  if c.tool.check then
+    os.remove(c.raw .. ".etlx")
+    os.remove(c.raw .. ".etlx.new")
+  end
+end
+
+--- Whether the tool succeeded.
+---@param c DotnetCountersCapture
+---@return boolean
+local function clean(c)
+  return c.exited ~= nil and c.exited.code == 0 and (c.exited.signal or 0) == 0
+end
+
+--- Whether the tool converted the file. It exits with 0 also when it could not, after printing the
+--- exception, and can leave half a file.
+---@param c DotnetCountersCapture
+---@return boolean
+local function converted(c)
+  for line in (c.exited.stderr or ""):gmatch("[^\r\n]+") do
+    if line:match(EXCEPTION) then
+      return false
+    end
+  end
+  return clean(c)
+end
+
+--- Whether the tool wrote the file. If it did not, delete what there is of it, except for a trace
+--- whose process ended: the tool fails if that happens while it stops, but the file may be read. A
+--- trace that could not be converted is still a trace.
 ---@param c DotnetCountersCapture
 ---@return boolean
 local function complete(c)
-  local ok = c.exited ~= nil and c.exited.code == 0 and (c.exited.signal or 0) == 0
-  local written = ok or (c.tool.written ~= nil and c.out:find(c.tool.written, 1, true) ~= nil)
-  c.size = written and size_of(c.raw) or nil
+  local written = clean(c) or (c.tool.written ~= nil and c.out:find(c.tool.written, 1, true) ~= nil)
+  local size = size_of(c.raw)
+  if written or (c.tool.keeps and not c.forced and collector.gone(c.pid)) then
+    c.size = size
+  end
+  remove_index(c)
   if not c.size then
+    c.removed = size ~= nil
     os.remove(c.raw)
   end
   if c.second then
-    local size = ok and c.size and size_of(c.second)
-    if size then
-      c.file, c.size = c.second, size
+    local second_size = c.exited and converted(c) and c.size and size_of(c.second)
+    if second_size then
+      c.file, c.size = c.second, second_size
     else
       os.remove(c.second)
     end
@@ -248,30 +299,32 @@ end
 --- Read the file of a process that ended while it was captured: if it was killed, the end of the
 --- file is missing though the tool succeeded.
 ---@param c DotnetCountersCapture
----@param on_done fun(readable: boolean?) nil when it could not be told
+---@param on_done fun(readable: boolean?, reason: string?) nil when it could not be told, and why
 local function check(c, on_done)
   local cmd = vim.list_extend({ c.opts.cmd }, c.tool.check(c.raw))
   local ok, proc = pcall(vim.system, cmd, { text = true, timeout = M.check_timeout * 1000 }, function(result)
     c.checker = nil
-    -- Its index of the trace, larger than the trace
-    os.remove(c.raw .. ".etlx")
+    remove_index(c)
     vim.schedule(function()
       if not active(c) then
         return
       end
+      local output = (result.stdout or "") .. "\n" .. (result.stderr or "")
       if result.code == 0 and (result.signal or 0) == 0 then
         on_done(true)
-      elseif result.code == 124 or (result.signal or 0) ~= 0 then
-        on_done(nil)
-      else
+      elseif output:find(c.tool.truncated, 1, true) then
         on_done(false)
+      elseif result.code == 124 then
+        on_done(nil, ("not read after %d s"):format(M.check_timeout))
+      else
+        on_done(nil, not c.forced and M.failure(result) or nil)
       end
     end)
   end)
   if ok then
     c.checker = proc
   else
-    on_done(nil)
+    on_done(nil, tostring(proc))
   end
 end
 
@@ -286,25 +339,35 @@ end
 
 --- The file is there: say what it lacks, if anything.
 ---@param c DotnetCountersCapture
----@param short boolean the process ended before the tool's time
+---@param ended string? that the process ended, if it did
 ---@param readable boolean?
-local function done(c, short, readable)
-  local ended = short and ("the process ended after %d s"):format(M.elapsed(c)) or "the process ended"
+---@param reason string? why that could not be told
+local function done(c, ended, readable, reason)
+  -- The tool failed before it had it all: that it can be read does not make it whole
+  if readable and not clean(c) and not c.out:find(c.tool.written or "", 1, true) then
+    readable = nil
+  end
   if readable == false or (c.tool.broken and c.out:find(c.tool.broken, 1, true)) then
     c.incomplete = true
-    settle(c, "done", ("incomplete, not every tool can open it (%s)"):format(ended))
+    settle(c, "done", "incomplete, not every tool can open it" .. (ended and (" (%s)"):format(ended) or ""))
   elseif readable == nil then
     c.incomplete = true
-    settle(c, "done", ("it may be incomplete (%s)"):format(ended))
+    local why = table.concat({ ended, reason and "it could not be checked: " .. reason }, "; ")
+    settle(c, "done", ("it may be incomplete (%s)"):format(why))
   elseif c.second and c.file ~= c.second then
     c.incomplete = true
-    local clean = c.exited.code == 0 and (c.exited.signal or 0) == 0
-    local reason = clean and "the tool wrote no such file" or M.failure(c.exited)
-    settle(c, "done", ("not converted to %s: %s"):format(c.opts.format, reason))
-  elseif short then
+    local why
+    if c.forced then
+      why = "it was forced to stop"
+    else
+      why = clean(c) and converted(c) and "the tool wrote no such file" or M.failure(c.exited)
+    end
+    settle(c, "done", ("not converted to %s: %s"):format(c.opts.format, why))
+  elseif ended and not c.out:find(c.tool.stopping, 1, true) then
     settle(c, "done", ended)
   elseif c.tool.keeps and c.interrupted and not c.timed_out then
-    settle(c, "done", ("stopped early, after %d s"):format(M.elapsed(c)))
+    -- Not counting what the tool took to stop
+    settle(c, "done", ("stopped early, after %d s"):format(math.floor((c.interrupted - c.started) / 1000)))
   else
     for text, message in pairs(c.tool.partial or {}) do
       if (c.exited.stdout or ""):find(text, 1, true) then
@@ -325,34 +388,56 @@ local function finish(c)
   c.timer:stop()
   c.timer:close()
   c.timer = nil
-  local signal = c.exited.signal or 0
   -- It may have finished just before it was stopped: that file is good
   if complete(c) then
-    -- It ends on its own before its time only when the process does. That tells before gone(),
-    -- which takes a zombie for a process
-    local short = c.tool.check ~= nil and not c.interrupted and c.ended - c.started < c.opts.timeout * 1000
-    if c.tool.check and (short or collector.gone(c.pid)) then
+    -- Without a word on stopping, it was the process that ended. That tells before gone(), which
+    -- takes a zombie for a process
+    local ended
+    if c.tool.stopping and not c.out:find(c.tool.stopping, 1, true) then
+      ended = ("the process ended after %d s"):format(M.elapsed(c))
+    elseif c.tool.check and collector.gone(c.pid) then
+      ended = "the process ended"
+    end
+    if ended then
       c.status = "stopping"
       c.opts.on_change(c)
-      check(c, function(readable)
-        done(c, short, readable)
+      check(c, function(readable, reason)
+        done(c, ended, readable, reason)
       end)
     else
-      done(c, false, true)
+      done(c, nil, true)
     end
+  elseif c.forced then
+    settle(c, "cancelled", "forced to stop, so there is no file")
   elseif c.timed_out then
-    settle(c, "failed", ("no result after %d s, stopped. The process may be paused or suspended"):format(c.timed_out))
+    local message = "no result after %d s, stopped%s. The process may be paused or suspended"
+    settle(c, "failed", message:format(c.timed_out, c.tool.keeps and c.removed and " and its file removed" or ""))
   elseif c.interrupted then
     -- Whoever stops a trace early expects a file
-    local killed = c.tool.keeps and signal ~= 0
-    settle(c, "cancelled", killed and "it had to be killed, so there is no file. Is the process suspended?" or nil)
+    local message
+    if c.tool.keeps and c.killed then
+      message = "it had to be killed, so there is no file. Is the process suspended?"
+    elseif c.tool.keeps and c.removed then
+      message = M.failure(c.exited) .. "; its file, incomplete, was removed"
+    end
+    settle(c, "cancelled", message)
   elseif collector.gone(c.pid) then
     settle(c, "failed", "the process ended before it was complete")
-  elseif c.exited.code == 0 and signal == 0 then
+  elseif clean(c) then
     settle(c, "failed", "the tool wrote no file")
   else
-    settle(c, "failed", M.failure(c.exited))
+    local removed = c.tool.keeps and c.removed and "; its file, incomplete, was removed" or ""
+    settle(c, "failed", M.failure(c.exited) .. removed)
   end
+end
+
+--- What cancel() would do to a trace that is stopping: kill what is left of it.
+---@param c DotnetCountersCapture
+---@return string
+local function next_cancel(c)
+  local kept = c.exited or c.out:find(c.tool.written, 1, true)
+  return "another `:DotnetCounters cancel` forces it, "
+    .. (kept and "and keeps the trace as it is" or "and loses the file")
 end
 
 --- Start a capture; one at a time for each process.
@@ -363,10 +448,12 @@ end
 function M.start(tool, opts)
   local going_on = M.running(opts.pid)
   if going_on then
-    return nil,
-      going_on.tool.keeps
-          and "it is already being captured; `:DotnetCounters cancel` ends that trace now, and keeps its file"
-        or "it is already being captured; `:DotnetCounters cancel` stops that"
+    local how = "`:DotnetCounters cancel` stops that"
+    if going_on.tool.keeps then
+      how = going_on.asked and "it is stopping; " .. next_cancel(going_on)
+        or "`:DotnetCounters cancel` ends that trace now, and keeps its file"
+    end
+    return nil, "it is already being captured; " .. how
   end
   -- Throws when it cannot be created
   local created, err = pcall(vim.fn.mkdir, opts.dir, "p")
@@ -458,18 +545,35 @@ function M.forget(pid)
   end
 end
 
---- Stop the capture of a process; a trace keeps its file. It ends once the tool has exited.
+--- Stop the capture of a process; a trace keeps its file. It ends once the tool has exited: that of
+--- a trace can take long, so a second call kills it.
 ---@param pid integer
 ---@return boolean cancelled false when there is none
+---@return string? warning what a second call does
 function M.cancel(pid)
   local c = M.running(pid)
   if not c then
     return false
   end
+  if not c.tool.keeps then
+    if not c.interrupted then
+      interrupt(c)
+    end
+    return true
+  end
+  if c.asked then
+    c.forced = true
+    kill(c, "sigkill")
+    if c.checker then
+      c.checker:kill("sigkill")
+    end
+    return true
+  end
+  c.asked = true
   if not c.interrupted then
     interrupt(c)
   end
-  return true
+  return true, "stopping, which can take minutes; " .. next_cancel(c)
 end
 
 --- Neovim is exiting: stop every capture, block until they are gone, and leave no partial file. A
