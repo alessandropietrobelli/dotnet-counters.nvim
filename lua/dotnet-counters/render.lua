@@ -235,6 +235,7 @@ end
 ---@field pid integer?
 ---@field status "starting"|"running"|"paused"|"stopped"|"error"
 ---@field message string?
+---@field waiting number? seconds without any data, once they are too many
 ---@field others {pid: integer, name: string?, status: string}[]? the other processes listed
 ---@field index integer? position of this process among all of them
 ---@field count integer? number of processes
@@ -306,6 +307,12 @@ function M.build(state, view, opts)
   b:blank()
 
   if state.samples == 0 then
+    if view.waiting then
+      b:add({ { M.fit(("Nothing has arrived yet after %g s."):format(view.waiting), width), "DotnetCountersPaused" } })
+      b:add({ { M.fit("Still waiting: with few counters the first", width), "DotnetCountersMuted" } })
+      b:add({ { M.fit("data can take longer.", width), "DotnetCountersMuted" } })
+      return b.lines
+    end
     b:add({ { view.status == "starting" and "Waiting for the first samples…" or "No data", "DotnetCountersMuted" } })
     return b.lines
   end

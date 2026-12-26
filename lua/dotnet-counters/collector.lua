@@ -9,24 +9,40 @@ local M = {}
 
 local uv = vim.uv or vim.loop
 
+-- How long a collector being rotated has to exit after SIGINT, and then after SIGKILL, in ms
+M.exit_timeout = 5000
+-- A `dotnet-counters` ended by a signal can leave its session open in the process: the runtime
+-- only drops it a moment later, and refuses another one until then. Delay in ms between the
+-- attempts to start again after a rotation, and how many are made
+M.retry_delay = 500
+M.max_retries = 10
+
 ---@class DotnetCountersCollectorOpts
 ---@field cmd string dotnet-counters executable
 ---@field pid integer
 ---@field counters string
 ---@field refresh_interval integer seconds
 ---@field max_file_size integer bytes
----@field on_events fun(events: DotnetCountersEvent[])
+---@field on_events fun(events: DotnetCountersEvent[], final: boolean) final: what was still in the
+---file when a `dotnet-counters` ended. After stop() these can still come, once, when it exits
 ---@field on_exit fun(err: string?) err is why it failed, nil when the process just ended
+
+--- One run of `dotnet-counters`: a rotation replaces it with another.
+---@class DotnetCountersRun
+---@field proc vim.SystemObj
+---@field file string
+---@field offset integer
+---@field parser DotnetCountersParser
+---@field received boolean whether any event came from it
 
 ---@class DotnetCountersCollector
 ---@field private opts DotnetCountersCollectorOpts
----@field private proc vim.SystemObj?
----@field private file string?
----@field private offset integer
----@field private parser DotnetCountersParser
+---@field private run DotnetCountersRun? nil once it ended, or was given up on
 ---@field private timer uv.uv_timer_t?
 ---@field private stopping boolean
 ---@field private rotating boolean
+---@field private rotated boolean whether the current run replaced another
+---@field private retries integer attempts left to start again after a rotation
 local Collector = {}
 Collector.__index = Collector
 
@@ -39,7 +55,9 @@ Collector.__index = Collector
 ---@return string?
 function M.failure(code, signal, output)
   if code == 0 and signal == 0 then
-    return nil
+    -- dotnet-counters exits with 0 also when the process already has a session
+    local reported = ("\n" .. output):match("\n%[?[Ee][Rr][Rr][Oo][Rr][%]:]:?%s*([^\n]*%S)")
+    return reported and vim.trim(reported)
   end
   -- "Error: ...", "[ERROR] ...": the word on its own, not inside a type name
   local msg = output:match("%f[%a][Ee][Rr][Rr][Oo][Rr]%f[%A]%]?:?%s*([^\n]*%S)")
@@ -72,11 +90,28 @@ function M.find_cmd(cmd)
   end
 end
 
+--- Whether the process no longer exists. One that cannot be signalled (EPERM) does.
+---@param pid integer
+---@return boolean
+local function gone(pid)
+  local _, _, code = uv.kill(pid, 0)
+  return code == "ESRCH"
+end
+
+--- Whether a `dotnet-counters` failed because the process already has a session.
+---@param err string?
+---@return boolean
+local function session_taken(err)
+  local msg = (err or ""):lower()
+  return msg:find("session is already in progress", 1, true) ~= nil or msg:find("concurrent sessions", 1, true) ~= nil
+end
+
 --- Start collecting. Throws when the process cannot be spawned.
 ---@param opts DotnetCountersCollectorOpts
 ---@return DotnetCountersCollector
 function M.start(opts)
-  local self = setmetatable({ opts = opts, offset = 0, stopping = false, rotating = false }, Collector)
+  local self =
+    setmetatable({ opts = opts, stopping = false, rotating = false, rotated = false, retries = 0 }, Collector)
   self:spawn()
   self.timer = uv.new_timer()
   self.timer:start(
@@ -90,13 +125,15 @@ function M.start(opts)
 end
 
 function Collector:spawn()
-  local file = vim.fn.tempname() .. ".json"
-  self.file = file
-  self.offset = 0
-  self.parser = parser.new()
   local o = self.opts
-  local stderr = {}
-  self.proc = vim.system({
+  local output = {}
+  ---@type DotnetCountersRun
+  local run = { file = vim.fn.tempname() .. ".json", offset = 0, parser = parser.new(), received = false }
+  -- dotnet-counters prints its errors (e.g. "Concurrent sessions are not supported") on stdout
+  local function collect_output(_, data)
+    table.insert(output, data)
+  end
+  run.proc = vim.system({
     o.cmd,
     "collect",
     "--process-id",
@@ -104,101 +141,180 @@ function Collector:spawn()
     "--format",
     "json",
     "--output",
-    self.file,
+    run.file,
     "--refresh-interval",
     tostring(o.refresh_interval),
     "--counters",
     o.counters,
-  }, {
-    -- dotnet-counters prints its errors (e.g. "Concurrent sessions are not supported") on stdout
-    stdout = function(_, data)
-      table.insert(stderr, data)
-    end,
-    stderr = function(_, data)
-      table.insert(stderr, data)
-    end,
-  }, function(result)
+  }, { stdout = collect_output, stderr = collect_output }, function(result)
     vim.schedule(function()
-      if self.rotating then
-        -- The old session is gone: the runtime accepts a new one now
-        self.rotating = false
-        os.remove(file)
-        if not self.stopping then
-          self:spawn()
-        end
-        return
-      end
-      self:cleanup()
-      if not self.stopping then
-        o.on_exit(M.failure(result.code, result.signal or 0, table.concat(stderr)))
-      end
+      self:exited(run, M.failure(result.code, result.signal or 0, table.concat(output)))
     end)
   end)
+  self.run = run
 end
 
-function Collector:poll()
-  if not self.file then
+--- A `dotnet-counters` exited: the one being stopped, the one being rotated, or one that ended
+--- by itself.
+---@param run DotnetCountersRun
+---@param err string?
+function Collector:exited(run, err)
+  if self.run ~= run then
+    -- Given up on earlier. It may have written the file again on its way out
+    os.remove(run.file)
     return
   end
-  local stat = uv.fs_stat(self.file)
-  if not stat or stat.size <= self.offset then
+  self:close_run()
+  if self.stopping then
     return
   end
-  local fd = uv.fs_open(self.file, "r", 438)
+  if self.rotating then
+    self.rotating = false
+    self:respawn()
+  elseif self.rotated and not run.received and gone(self.opts.pid) then
+    -- The process ended just as its collector was being replaced: nothing failed
+    self:finish()
+  elseif self.rotated and not run.received and self.retries > 0 and session_taken(err) then
+    self.retries = self.retries - 1
+    vim.defer_fn(function()
+      if not self.stopping then
+        self:respawn()
+      end
+    end, M.retry_delay)
+  else
+    self:finish(err)
+  end
+end
+
+--- Start again after a rotation, now that the old `dotnet-counters` has exited.
+function Collector:respawn()
+  if gone(self.opts.pid) then
+    self:finish()
+    return
+  end
+  self.rotated = true
+  local ok, err = pcall(self.spawn, self)
+  if not ok then
+    self:finish(("could not restart dotnet-counters: %s"):format(err))
+  end
+end
+
+--- Pass on the events written since the last read.
+---@param final boolean
+function Collector:read(final)
+  local run = self.run
+  local stat = run and uv.fs_stat(run.file)
+  if not run or not stat or stat.size <= run.offset then
+    return
+  end
+  local fd = uv.fs_open(run.file, "r", 438)
   if not fd then
     return
   end
-  local data = uv.fs_read(fd, stat.size - self.offset, self.offset)
+  local data = uv.fs_read(fd, stat.size - run.offset, run.offset)
   uv.fs_close(fd)
   if not data or #data == 0 then
     return
   end
-  self.offset = self.offset + #data
-  local events = self.parser:feed(data)
+  run.offset = run.offset + #data
+  local events = run.parser:feed(data)
   if #events > 0 then
-    self.opts.on_events(events)
+    run.received = true
+    self.opts.on_events(events, final)
   end
-  if self.offset > self.opts.max_file_size then
+end
+
+function Collector:poll()
+  -- While it is rotated or stopped, the rest is read when it exits
+  if self.rotating or self.stopping or not self.run then
+    return
+  end
+  self:read(false)
+  if self.run and self.run.offset > self.opts.max_file_size then
     self:rotate()
   end
 end
 
 --- Start over on a new file. The runtime only allows one session per process, so the new
---- collector is spawned from the old one's exit callback.
+--- collector is spawned once the old one has exited; one that does not is killed.
 function Collector:rotate()
-  if self.rotating or not self.proc then
+  local run = self.run
+  if self.rotating or self.stopping or not run then
     return
   end
   self.rotating = true
-  self.file = nil
-  self.proc:kill("sigint")
+  self.retries = M.max_retries
+  -- By the time a timer fires this run may have exited, and another one be collecting
+  local function still_there()
+    return self.run == run and not self.stopping
+  end
+  if not run.proc:is_closing() then
+    run.proc:kill("sigint")
+  end
+  vim.defer_fn(function()
+    if not still_there() then
+      return
+    end
+    if not run.proc:is_closing() then
+      run.proc:kill("sigkill")
+    end
+    vim.defer_fn(function()
+      if still_there() then
+        self:close_run()
+        self.rotating = false
+        self:finish("dotnet-counters did not exit when it was restarted")
+      end
+    end, M.exit_timeout)
+  end, M.exit_timeout)
 end
 
-function Collector:cleanup()
+--- Done with the current run: read what it wrote since the last poll, which includes the samples
+--- `dotnet-counters` still held if it ended by itself, and delete its file.
+function Collector:close_run()
+  local run = self.run
+  if run then
+    self:read(true)
+    os.remove(run.file)
+    self.run = nil
+  end
+end
+
+function Collector:stop_timer()
   if self.timer then
     self.timer:stop()
     self.timer:close()
     self.timer = nil
   end
-  if self.file then
-    os.remove(self.file)
-    self.file = nil
-  end
 end
 
---- Stop collecting. SIGINT lets dotnet-counters close the EventPipe session cleanly,
---- otherwise the next attach to the same process can fail with "concurrent sessions".
---- With `wait` (Neovim is exiting, so a deferred kill would never run) it blocks until the
---- process is gone, killing it after 2 s.
+--- Collection ended without being asked to.
+---@param err string?
+function Collector:finish(err)
+  self:stop_timer()
+  self.opts.on_exit(err)
+end
+
+--- Stop collecting. SIGINT, as Ctrl-C would, so that a dotnet-counters that handles it can close
+--- its session. What it wrote last is passed on when it exits, and its file is deleted only then,
+--- since it could write it again. With `wait` (Neovim is exiting, so a deferred kill would never
+--- run) it blocks until the process is gone, killing it after 2 s, and drops those samples.
 ---@param wait boolean?
 function Collector:stop(wait)
   if self.stopping then
     return
   end
   self.stopping = true
-  if self.proc and not self.proc:is_closing() then
-    self.proc:kill("sigint")
-    local proc = self.proc
+  self:stop_timer()
+  local run = self.run
+  if not run then
+    return
+  end
+  local proc = run.proc
+  if not proc:is_closing() then
+    -- One being rotated already got it
+    if not self.rotating then
+      proc:kill("sigint")
+    end
     if wait then
       proc:wait(2000)
     else
@@ -209,7 +325,10 @@ function Collector:stop(wait)
       end, 3000)
     end
   end
-  self:cleanup()
+  if wait then
+    os.remove(run.file)
+    self.run = nil
+  end
 end
 
 return M

@@ -9,6 +9,34 @@ commands may land in a minor release; they will always be listed here.
 
 ## [Unreleased]
 
+### Added
+
+- A process that has sent no data after ten refresh intervals says so in the
+  panel, and in one notification, until its first data arrives. It is still
+  waited for: with few counters `dotnet-counters` takes longer to write. Time
+  paused in the debugger does not count
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+
+### Fixed
+
+- Metrics no longer stop when the output file passes `max_file_size`:
+  `dotnet-counters` is started again until the runtime lets go of the previous
+  session (for about 5 seconds), instead of the process reading "stopped" at the
+  first refusal
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- A `dotnet-counters` that does not exit when it is restarted for
+  `max_file_size` is killed after 5 seconds, and one that cannot be killed or
+  started again is reported, instead of reading "running" with no new data. If
+  the process itself has ended meanwhile, it reads "stopped"
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- The last samples `dotnet-counters` writes, such as those right before the
+  process exits, are shown instead of being deleted with its file
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+- "Another metrics collection session is already in progress" is reported as an
+  error; the process used to read "stopped" with no reason, as
+  `dotnet-counters` exits with code 0
+  ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
+
 ## [0.2.0] - 2026-11-14
 
 ### Added

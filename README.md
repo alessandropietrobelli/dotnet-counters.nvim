@@ -203,8 +203,10 @@ fills its height at a steady 300 MB stays green, and only turns yellow and red a
   attaching fails with "concurrent sessions are not supported" and the panel says so.
 - **About a second of delay.** `dotnet-counters` only writes to a file, in chunks of ~10 KB, so
   samples land with roughly one refresh interval of lag.
+  With few counters a chunk takes longer to fill: after ten refresh intervals without any data the
+  panel says that nothing has arrived yet, and keeps waiting.
 - **Temporary file.** The collector writes ~10 KB/s to a temporary file, which is restarted past
-  `max_file_size` (a gap of a sample or two) and deleted when collection stops.
+  `max_file_size` (a gap of a few samples) and deleted when collection stops.
 - **The cost grows with each process.** Every process collected runs its own `dotnet-counters`
   and writes its own temporary file, so three services debugged together cost three times one.
 - **Thread pool on .NET 9+.** The thread and queue counts are published as up/down counters, which

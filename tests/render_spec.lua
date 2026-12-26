@@ -134,6 +134,24 @@ describe("panel content", function()
     assert.is_true(has_http("aspnet8.json"))
   end)
 
+  it("says that nothing has arrived yet, inside the panel", function()
+    local function text(view, width)
+      local lines = render.build(metrics.new(10), view, { width = width, graph_height = 2 })
+      for _, line in ipairs(lines) do
+        assert.is_true(vim.fn.strdisplaywidth(line.text) <= width - 2, line.text)
+      end
+      return table.concat(
+        vim.tbl_map(function(line)
+          return line.text
+        end, lines),
+        "\n"
+      )
+    end
+    assert.truthy(text({ status = "starting", waiting = 10 }, 46):find("Nothing has arrived yet after 10 s.", 1, true))
+    assert.truthy(text({ status = "running", waiting = 10 }, 24):find("Nothing has", 1, true))
+    assert.is_nil(text({ status = "starting" }, 46):find("Nothing", 1, true))
+  end)
+
   it("lists the other processes under the header, inside the panel", function()
     local lines = render.build(metrics.new(10), {
       status = "running",
