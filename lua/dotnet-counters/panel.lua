@@ -59,7 +59,8 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
 ---@param on_reset fun()
 ---@param on_next fun(step: integer)?
 ---@param on_gcdump fun()?
-local function ensure_buf(on_reset, on_next, on_gcdump)
+---@param on_trace fun()?
+local function ensure_buf(on_reset, on_next, on_gcdump, on_trace)
   if buf and vim.api.nvim_buf_is_valid(buf) then
     return buf
   end
@@ -83,6 +84,9 @@ local function ensure_buf(on_reset, on_next, on_gcdump)
   if on_gcdump then
     vim.keymap.set("n", "D", on_gcdump, { buffer = buf, desc = "Take a GC dump of the .NET process shown" })
   end
+  if on_trace then
+    vim.keymap.set("n", "T", on_trace, { buffer = buf, desc = "Trace the .NET process shown" })
+  end
   return buf
 end
 
@@ -90,7 +94,8 @@ end
 ---@param on_reset fun()
 ---@param on_next fun(step: integer)? cycle between the processes collected
 ---@param on_gcdump fun()? take a GC dump of the process shown
-function M.open(opts, on_reset, on_next, on_gcdump)
+---@param on_trace fun()? trace the process shown
+function M.open(opts, on_reset, on_next, on_gcdump, on_trace)
   if M.is_open() then
     return
   end
@@ -100,7 +105,7 @@ function M.open(opts, on_reset, on_next, on_gcdump)
   -- Local to the panel in this window: another buffer put there gets the usual options back, except
   -- for those release() resets
   local wo = vim.wo[win][0]
-  vim.api.nvim_win_set_buf(win, ensure_buf(on_reset, on_next, on_gcdump))
+  vim.api.nvim_win_set_buf(win, ensure_buf(on_reset, on_next, on_gcdump, on_trace))
   wo.number = false
   wo.relativenumber = false
   wo.signcolumn = "no"

@@ -244,11 +244,12 @@ end
 ---@field capture DotnetCountersCaptureView? the capture of this process, going on or ended
 
 ---@class DotnetCountersCaptureView
----@field label string "GC dump"
+---@field label string "GC dump" or "Trace"
 ---@field status "running"|"stopping"|"done"|"cancelled"|"failed"
 ---@field elapsed integer seconds
 ---@field file string
 ---@field size integer? bytes, when done
+---@field total integer? seconds it lasts, when known
 ---@field incomplete boolean? done, but something is missing: `message` says what
 ---@field message string? why it failed
 
@@ -266,7 +267,8 @@ end
 local function capture_line(b, c, width)
   local text, hl
   if c.status == "running" then
-    text, hl = ("◌ %s… %d s"):format(c.label, c.elapsed), "DotnetCountersPaused"
+    local time = c.total and ("%d / %d"):format(c.elapsed, c.total) or tostring(c.elapsed)
+    text, hl = ("◌ %s… %s s"):format(c.label, time), "DotnetCountersPaused"
   elseif c.status == "stopping" then
     text, hl = ("◌ %s: stopping…"):format(c.label), "DotnetCountersPaused"
   elseif c.status == "done" and c.incomplete then

@@ -45,6 +45,15 @@ local subcommands = {
   gcdump = function()
     require("dotnet-counters").gcdump()
   end,
+  trace = function(args)
+    -- Digits only: tonumber() also takes "0x10" and "1e3"
+    local seconds = args[1] and args[1]:match("^%d+$")
+    if args[2] or (args[1] and not seconds) then
+      usage("Usage: :DotnetCounters trace [seconds]")
+    else
+      require("dotnet-counters").trace(tonumber(seconds))
+    end
+  end,
   cancel = function()
     require("dotnet-counters").cancel()
   end,

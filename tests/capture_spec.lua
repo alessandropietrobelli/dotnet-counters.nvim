@@ -1,4 +1,4 @@
--- GC dumps from the panel (#4), with fake processes, timers and clock: each test decides when the
+-- GC dumps and traces from the panel (#4), with fake processes, timers and clock: each test decides when the
 -- tool exits, and moves the time by hand. The panel is the real one.
 local capture = require("dotnet-counters.capture")
 local collector = require("dotnet-counters.collector")
@@ -9,7 +9,7 @@ local WARNING =
   "Warning: the target runtime does not support non-lossy (Block) buffering, the gcdump may be incomplete.\n"
 local LEVELS = vim.log.levels
 
-describe("a GC dump", function()
+describe("a capture", function()
   local real, dir, now, procs, timers, notified, gone, spawn_error, waits, sessions
   -- The hooks go in once, at the first setup()
   local listeners = { before = {}, after = {} }
@@ -71,11 +71,14 @@ describe("a GC dump", function()
       end
       return 0
     end
-    vim.system = function(cmd, _, on_exit)
+    vim.system = function(cmd, opts, on_exit)
       if spawn_error then
         error(spawn_error, 0)
       end
       local proc = { cmd = cmd, signals = {}, closed = false, file = cmd[vim.fn.index(cmd, "-o") + 2] }
+      function proc.print(text)
+        opts.stdout(nil, text)
+      end
       function proc:kill(signal)
         assert.is_false(self.closed, "signalled after it exited")
         table.insert(self.signals, signal)
@@ -88,9 +91,13 @@ describe("a GC dump", function()
         fd:write(("x"):rep(size))
         fd:close()
       end
-      function proc:exit(code, stdout, signal)
+      function proc:exit(code, stdout, signal, stderr)
         self.closed = true
-        on_exit({ code = code, signal = signal or 0, stdout = stdout or "", stderr = WARNING })
+        -- With a handler for it, the result has no stdout
+        if opts.stdout then
+          stdout = nil
+        end
+        on_exit({ code = code, signal = signal or 0, stdout = stdout, stderr = stderr or WARNING })
       end
       table.insert(procs, proc)
       return proc
@@ -106,7 +113,10 @@ describe("a GC dump", function()
         return sessions
       end,
     }
-    dc.setup({ cmd = vim.v.progpath, capture = { output_dir = dir, gcdump = { cmd = vim.v.progpath } } })
+    dc.setup({
+      cmd = vim.v.progpath,
+      capture = { output_dir = dir, gcdump = { cmd = vim.v.progpath }, trace = { cmd = vim.v.progpath } },
+    })
     dc.attach(100, "My App")
   end)
 
@@ -536,31 +546,32 @@ describe("a GC dump", function()
       assert.equals(tools, procs[2].cmd[1])
     end)
 
-    -- What :checkhealth says of dotnet-gcdump
-    local function check(cmd)
+    -- What :checkhealth says of one of the tools
+    local function check(cmd, kind)
+      kind = kind or "gcdump"
       local health, reports = vim.health, {}
       vim.health = setmetatable({}, {
-        __index = function(_, kind)
+        __index = function(_, level)
           return function(msg)
-            table.insert(reports, kind .. ": " .. msg)
+            table.insert(reports, level .. ": " .. msg)
           end
         end,
       })
-      dc.config.capture.gcdump.cmd = cmd
+      dc.config.capture[kind].cmd = cmd
       dc.config.cmd = "/no/such/counters"
       vim.system, vim.schedule, vim.uv.new_timer = real.system, real.schedule, real.new_timer
       local ok, err = pcall(require("dotnet-counters.health").check)
       vim.health = health
       assert.is_true(ok, err)
       local found = vim.tbl_filter(function(r)
-        return r:find("gcdump", 1, true) ~= nil
+        return r:find("dotnet-" .. kind, 1, true) ~= nil or r:find("capture." .. kind, 1, true) ~= nil
       end, reports)
       assert.equals(1, #found)
       return found[1]
     end
 
-    local function tool(body)
-      local path = dir .. "/fake-gcdump"
+    local function tool(name, body)
+      local path = dir .. "/" .. name
       vim.fn.writefile({ "#!/bin/sh", body }, path)
       vim.fn.setfperm(path, "rwx------")
       return path
@@ -574,15 +585,21 @@ describe("a GC dump", function()
         return 0
       end
       assert.matches("^info: .*dotnet tool install %-g dotnet%-gcdump", check())
+      assert.matches("^info: .*for traces.*install %-g dotnet%-trace", check(nil, "trace"))
     end)
 
     it("which is not where the config says is a warning in :checkhealth", function()
       assert.equals("warn: capture.gcdump.cmd is not an executable: /no/such/gcdump", check("/no/such/gcdump"))
+      assert.equals("warn: capture.trace.cmd is not an executable: /no/such/trace", check("/no/such/trace", "trace"))
     end)
 
     it("which is there gives its version, or why it cannot, in :checkhealth", function()
-      assert.matches("^info: dotnet%-gcdump 10%.0%.1 %(", check(tool("echo 10.0.1+abc")))
-      assert.matches("^warn: .*%-%-version` failed: boom$", check(tool("echo 'Error: boom' >&2; exit 1")))
+      assert.matches("^info: dotnet%-gcdump 10%.0%.1 %(", check(tool("dotnet-gcdump", "echo 10.0.1+abc")))
+      assert.matches("^info: dotnet%-trace 11%.0 %(", check(tool("dotnet-trace", "echo 11.0"), "trace"))
+      assert.matches(
+        "^warn: .*%-%-version` failed: boom$",
+        check(tool("dotnet-gcdump", "echo 'Error: boom' >&2; exit 1"))
+      )
     end)
   end)
 
@@ -750,6 +767,454 @@ describe("a GC dump", function()
       blocking()
       capture.leave()
       assert.same({}, waits)
+    end)
+  end)
+
+  describe("that is a trace", function()
+    -- What dotnet-trace prints, as it comes
+    local STARTED = "Trace Duration : 00:00:00:30\n\n"
+    local STOPPING = "Stopping the trace. This may take several minutes depending on the application being traced.\n"
+    local COMPLETED = "\nTrace completed.\n"
+    local CONVERTING = "Processing trace data file 'a' to create a new Speedscope file 'b'.\n"
+    local BROKEN = "Detected a potentially broken trace. Continuing with best-efforts to convert the trace\n"
+
+    local function start(seconds)
+      -- No data is expected of the process: only what the trace says counts
+      dc.detach()
+      dc.trace(seconds)
+      local proc = procs[#procs]
+      if proc then
+        proc.print(STARTED)
+      end
+      return proc
+    end
+
+    local function ends(proc, code, signal)
+      proc:exit(code or 0, "", signal)
+    end
+
+    local function converted(proc)
+      return (proc.file:gsub("nettrace$", "speedscope.json"))
+    end
+
+    local function convert(proc, size)
+      vim.fn.writefile({ ("x"):rep(size - 1) }, converted(proc))
+    end
+
+    it("lasts 30 s, shows how far it is, and gives the full path", function()
+      local proc = start()
+      assert.same({
+        vim.v.progpath,
+        "collect",
+        "-p",
+        "100",
+        "--duration",
+        "00:00:00:30",
+        "-o",
+        proc.file,
+        "--format",
+        "NetTrace",
+      }, proc.cmd)
+      assert.matches("/My_App_100_%d+_%d+%.nettrace$", proc.file)
+      shows("◌ Trace… 0 / 30 s")
+      advance(12)
+      shows("◌ Trace… 12 / 30 s")
+      advance(18)
+      proc:write(2048)
+      proc.print(STOPPING .. COMPLETED)
+      ends(proc)
+      assert.equals(1, #procs, "a process still there needs no check")
+      assert.equals(1, #notified)
+      assert.equals(("Trace of My App (pid 100): %s (2.0 KB)"):format(proc.file), last().msg)
+      assert.equals(LEVELS.INFO, last().level)
+      shows("✓ Trace 2.0 KB: My_App_100_")
+    end)
+
+    it("is started with T in the panel, for the time configured", function()
+      dc.config.capture.trace.duration = 90061
+      vim.api.nvim_win_call(vim.fn.bufwinid("dotnet-counters://panel"), function()
+        vim.cmd("normal T")
+      end)
+      assert.equals("01:01:01:01", procs[1].cmd[6])
+    end)
+
+    it("lasts the seconds it is given", function()
+      assert.equals("00:00:02:05", start(125).cmd[6])
+      shows("0 / 125 s")
+    end)
+
+    it("refuses other durations", function()
+      for _, seconds in ipairs({ 0, -1, 1.5, 86401, math.huge, 0 / 0, "5" }) do
+        notified = {}
+        dc.trace(seconds)
+        assert.equals(0, #procs)
+        assert.equals(1, #notified)
+        assert.matches("whole number of seconds from 1 to 86400", last().msg)
+        assert.equals(LEVELS.ERROR, last().level)
+      end
+    end)
+
+    it("keeps its file when it is stopped early, and says so", function()
+      local proc = start()
+      advance(4)
+      dc.cancel()
+      dc.cancel()
+      assert.same({ "sigint" }, proc.signals)
+      shows("◌ Trace: stopping…")
+      proc:write(10)
+      proc.print(STOPPING .. COMPLETED)
+      ends(proc)
+      assert.equals(("Trace of My App (pid 100): %s (10 B), stopped early, after 4 s"):format(proc.file), last().msg)
+      assert.equals(LEVELS.INFO, last().level)
+      shows("✓ Trace 10 B: ")
+      assert.same({ vim.fs.basename(proc.file) }, files())
+    end)
+
+    it("is not killed while it is ending, however long that takes", function()
+      local proc = start()
+      dc.cancel()
+      advance(3)
+      -- In two pieces, as a pipe may cut it
+      proc.print("Stopping ")
+      proc.print("the trace. This may take")
+      advance(300)
+      assert.same({ "sigint" }, proc.signals)
+      proc:write(10)
+      ends(proc)
+      assert.equals(1, #files())
+    end)
+
+    it("is neither stopped nor interrupted while it is converted after its time", function()
+      dc.config.capture.trace.format = "Speedscope"
+      local proc = start(5)
+      advance(5)
+      proc.print(STOPPING .. COMPLETED .. CONVERTING)
+      advance(100)
+      shows("◌ Trace: stopping…")
+      dc.cancel()
+      advance(10)
+      assert.same({}, proc.signals)
+      proc:write(10)
+      convert(proc, 20)
+      ends(proc)
+      assert.equals(("Trace of My App (pid 100): %s (20 B)"):format(converted(proc)), last().msg)
+    end)
+
+    it("is killed 5 s after it was cancelled if it does not react, leaving no file", function()
+      local proc = start()
+      advance(2)
+      dc.cancel()
+      advance(4)
+      assert.same({ "sigint" }, proc.signals)
+      advance(1)
+      assert.same({ "sigint", "sigkill" }, proc.signals)
+      proc:write(10)
+      ends(proc, 0, 9)
+      assert.matches("cancelled: it had to be killed, so there is no file", last().msg)
+      assert.equals(LEVELS.WARN, last().level)
+      shows("■ Trace cancelled")
+      assert.same({}, files())
+    end)
+
+    it("is cancelled if it had not begun", function()
+      local proc = start()
+      dc.cancel()
+      ends(proc, 2)
+      assert.equals("Trace of My App (pid 100): cancelled", last().msg)
+      assert.equals(LEVELS.INFO, last().level)
+    end)
+
+    it("is stopped 30 s after its time, then killed", function()
+      local proc = start(10)
+      advance(39)
+      assert.same({}, proc.signals)
+      advance(1)
+      assert.same({ "sigint" }, proc.signals)
+      advance(5)
+      assert.same({ "sigint", "sigkill" }, proc.signals)
+      proc:write(10)
+      ends(proc, 0, 9)
+      assert.matches("no result after 40 s, stopped%. The process may be paused or suspended$", last().msg)
+      assert.equals(LEVELS.ERROR, last().level)
+      assert.same({}, files())
+    end)
+
+    it("is good, and not called stopped early, if it completes once stopped after its time", function()
+      local proc = start(10)
+      advance(40)
+      proc:write(10)
+      proc.print(STOPPING .. COMPLETED)
+      ends(proc)
+      assert.matches("%(10 B%)$", last().msg)
+    end)
+
+    it("gives only the first line of an error, without its type", function()
+      local proc = start()
+      proc:exit(
+        2,
+        "",
+        0,
+        "[ERROR] System.ArgumentException: Process with an Id of 100 is not running.\n   at System.Foo()\n   at X()\n"
+      )
+      assert.equals("Trace of My App (pid 100): Process with an Id of 100 is not running.", last().msg)
+      shows("✗ Trace failed: Process with")
+    end)
+
+    describe("of a process that ends", function()
+      local function check_of(proc)
+        local check = procs[#procs]
+        assert.same({ vim.v.progpath, "report", proc.file, "topN" }, check.cmd)
+        vim.fn.writefile({ "index" }, proc.file .. ".etlx")
+        shows("◌ Trace: stopping…")
+        return check
+      end
+
+      local function ended(after)
+        local proc = start()
+        advance(after)
+        gone[100] = true
+        proc:write(10)
+        proc.print(COMPLETED)
+        ends(proc)
+        return proc, check_of(proc)
+      end
+
+      it("is good if it can be read", function()
+        local proc, check = ended(4)
+        -- The time it took to check does not count
+        now = now + 9000
+        check:exit(0)
+        assert.equals(
+          ("Trace of My App (pid 100): %s (10 B), the process ended after 4 s"):format(proc.file),
+          last().msg
+        )
+        assert.equals(LEVELS.INFO, last().level)
+        assert.same({ vim.fs.basename(proc.file) }, files())
+      end)
+
+      it("is incomplete if it cannot", function()
+        local proc, check = ended(4)
+        check:exit(1, "Read past end of stream.")
+        assert.matches(
+          "(10 B), incomplete, not every tool can open it (the process ended after 4 s)",
+          last().msg,
+          1,
+          true
+        )
+        assert.equals(LEVELS.WARN, last().level)
+        shows("▲ Trace 10 B, incomplete")
+        assert.same({ vim.fs.basename(proc.file) }, files())
+      end)
+
+      it("may be incomplete if that cannot be told", function()
+        local _, check = ended(4)
+        check:exit(124, "", 15)
+        assert.matches("it may be incomplete (the process ended after 4 s)", last().msg, 1, true)
+        assert.equals(LEVELS.WARN, last().level)
+        dc.trace()
+        procs[#procs]:write(10)
+        spawn_error = "EMFILE"
+        ends(procs[#procs])
+        assert.matches("it may be incomplete", last().msg)
+      end)
+
+      it("is checked also if the process is a zombie, or ended at the very end", function()
+        local proc = start()
+        advance(4)
+        proc:write(10)
+        proc.print(COMPLETED)
+        ends(proc)
+        check_of(proc):exit(0)
+        assert.matches("the process ended after 4 s", last().msg)
+        proc = start()
+        advance(30)
+        gone[100] = true
+        proc:write(10)
+        proc.print(STOPPING .. COMPLETED)
+        ends(proc)
+        check_of(proc):exit(0)
+        assert.matches("%(10 B%)$", last().msg)
+      end)
+
+      it("is incomplete when its conversion says so", function()
+        dc.config.capture.trace.format = "Speedscope"
+        local proc = start()
+        advance(4)
+        gone[100] = true
+        proc:write(10)
+        convert(proc, 20)
+        proc.print(COMPLETED .. CONVERTING .. BROKEN .. "Conversion complete\n")
+        ends(proc)
+        check_of(proc):exit(0)
+        assert.matches("speedscope.json (20 B), incomplete", last().msg, 1, true)
+        assert.equals(2, #files())
+      end)
+
+      it("still counts as going on while it is checked", function()
+        local proc, check = ended(30)
+        dc.trace()
+        assert.matches("already being captured", last().msg)
+        dc.cancel()
+        assert.same({}, proc.signals)
+        check:exit(0)
+        assert.matches("%(10 B%)$", last().msg)
+      end)
+    end)
+
+    describe("in the Speedscope format", function()
+      before_each(function()
+        dc.config.capture.trace.format = "Speedscope"
+      end)
+
+      it("gives the converted file, and keeps the other", function()
+        local proc = start()
+        assert.equals("Speedscope", proc.cmd[#proc.cmd])
+        advance(30)
+        proc:write(10)
+        convert(proc, 20)
+        proc.print(STOPPING .. COMPLETED .. CONVERTING .. "Conversion complete\n")
+        ends(proc)
+        assert.equals(("Trace of My App (pid 100): %s (20 B)"):format(converted(proc)), last().msg)
+        assert.equals(2, #files())
+      end)
+
+      it("keeps the trace when the conversion fails", function()
+        local proc = start()
+        advance(30)
+        proc:write(10)
+        convert(proc, 20)
+        proc.print(STOPPING .. COMPLETED .. CONVERTING)
+        proc:exit(1, "", 0, "[ERROR] System.IO.IOException: disk full\n   at X()\n")
+        assert.equals(
+          ("Trace of My App (pid 100): %s (10 B), not converted to Speedscope: disk full"):format(proc.file),
+          last().msg
+        )
+        assert.equals(LEVELS.WARN, last().level)
+        assert.same({ vim.fs.basename(proc.file) }, files())
+      end)
+
+      it("does not overwrite a converted file whose trace was deleted", function()
+        local strftime = vim.fn.strftime
+        vim.fn.strftime = function()
+          return "20261226_120000"
+        end
+        vim.fn.writefile({}, dir .. "/App_1_20261226_120000.speedscope.json")
+        local file, second = capture.path(dir, "App", 1, "nettrace", "speedscope.json")
+        vim.fn.strftime = strftime
+        assert.equals(dir .. "/App_1_20261226_120000_2.nettrace", file)
+        assert.equals(dir .. "/App_1_20261226_120000_2.speedscope.json", second)
+      end)
+    end)
+
+    it("is one capture at a time with GC dumps, and says that stopping keeps it", function()
+      start()
+      dc.gcdump()
+      assert.equals(1, #procs)
+      assert.matches("`:DotnetCounters cancel` ends that trace now, and keeps its file", last().msg, 1, true)
+    end)
+
+    it("is refused while the process is paused, and warns when it pauses", function()
+      local session = debugged()
+      dc.trace()
+      assert.equals(1, #procs)
+      session.stopped_thread_id = 1
+      fire("event_stopped", session)
+      assert.matches("was paused during its trace, which", last().msg)
+      ends(procs[1], 2)
+      dc.trace()
+      assert.equals(1, #procs)
+      assert.matches("continue it, then take the trace", last().msg)
+    end)
+
+    it("needs dotnet-trace", function()
+      dc.config.capture.trace.cmd = "/no/such/trace"
+      dc.trace()
+      assert.matches("capture.trace.cmd is not an executable: /no/such/trace", last().msg, 1, true)
+      dc.config.capture.trace.cmd = nil
+      vim.fn.exepath = function()
+        return ""
+      end
+      vim.fn.executable = function()
+        return 0
+      end
+      dc.trace()
+      assert.equals("dotnet-trace not found. Install it with `dotnet tool install -g dotnet-trace`.", last().msg)
+      assert.equals(0, #procs)
+    end)
+
+    describe("when Neovim exits", function()
+      local function leave(during)
+        vim.schedule = function() end
+        vim.wait = function(ms, cond)
+          table.insert(waits, ms)
+          during(#waits)
+          return cond()
+        end
+        vim.api.nvim_exec_autocmds("VimLeavePre", { group = "dotnet-counters" })
+      end
+
+      it("is stopped and kept if it completes in time, sharing the 10 s with the others", function()
+        dc.trace()
+        dc.attach(200, "Worker")
+        dc.gcdump()
+        leave(function()
+          assert.same({ "sigint" }, procs[1].signals)
+          assert.same({ "sigint" }, procs[2].signals)
+          procs[1]:write(10)
+          procs[1].print(STOPPING .. COMPLETED)
+          procs[1]:exit(0)
+          procs[2]:write(10)
+          procs[2]:exit(255)
+        end)
+        assert.same({ 10000 }, waits)
+        assert.same({ vim.fs.basename(procs[1].file) }, files())
+      end)
+
+      it("is killed and removed if it does not", function()
+        local proc = start()
+        leave(function(n)
+          if n == 2 then
+            assert.same({ "sigint", "sigkill" }, proc.signals)
+            proc:write(10)
+            ends(proc, 0, 9)
+          end
+        end)
+        assert.same({ 10000, 1000 }, waits)
+        assert.same({}, files())
+      end)
+
+      it("is kept without the half of its conversion", function()
+        dc.config.capture.trace.format = "Speedscope"
+        local proc = start()
+        proc:write(10)
+        proc.print(STOPPING .. COMPLETED .. CONVERTING)
+        leave(function(n)
+          if n == 2 then
+            -- Ending already: it needed no SIGINT
+            assert.same({ "sigkill" }, proc.signals)
+            convert(proc, 20)
+            ends(proc, 0, 9)
+          end
+        end)
+        assert.same({ vim.fs.basename(proc.file) }, files())
+      end)
+
+      it("does not wait for its check, and leaves no index", function()
+        local proc = start()
+        advance(4)
+        proc:write(10)
+        ends(proc)
+        vim.fn.writefile({ "index" }, proc.file .. ".etlx")
+        leave(function(n)
+          assert.equals("sigkill", procs[2].signals[1])
+          -- Slow to die: waited for, or it would write the index after this
+          if n == 2 then
+            procs[2]:exit(0, "", 9)
+          end
+        end)
+        assert.same({ 10000, 1000 }, waits)
+        assert.same({ vim.fs.basename(proc.file) }, files())
+      end)
     end)
   end)
 end)

@@ -27,7 +27,8 @@ M.default_config = {
     -- Instruments that get a full graph instead of a line, e.g. { "orders.processed" }
     graphs = {},
   },
-  -- Files captured from the process shown with `D` in the panel, or :DotnetCounters gcdump
+  -- Files captured from the process shown: GC dumps with `D` in the panel or :DotnetCounters
+  -- gcdump, traces with `T` or :DotnetCounters trace
   capture = {
     -- Where they go, created if missing; nil is the working directory at that moment
     output_dir = nil,
@@ -36,6 +37,14 @@ M.default_config = {
       cmd = nil,
       -- Seconds before giving up; a large heap can need more
       timeout = 30,
+    },
+    trace = {
+      -- dotnet-trace executable; nil looks in PATH and then ~/.dotnet/tools
+      cmd = nil,
+      -- Seconds it lasts, unless :DotnetCounters trace is given others
+      duration = 30,
+      -- "NetTrace", or "Speedscope" to also convert it for https://www.speedscope.app
+      format = "NetTrace",
     },
   },
   dap = {
@@ -140,6 +149,7 @@ local function redraw()
         label = c.label,
         status = c.status,
         elapsed = capture.elapsed(c),
+        total = c.total,
         incomplete = c.incomplete,
         file = c.file,
         size = c.size,
@@ -176,6 +186,10 @@ local function reset()
     shown.state:reset()
   end
   redraw()
+end
+
+local function open_panel()
+  panel.open(M.config.window, reset, M.next, M.gcdump, M.trace)
 end
 
 ---@return string?
@@ -390,7 +404,7 @@ local function attach(pid, name, owner)
       existing.owner = owner
     end
     shown = existing
-    panel.open(M.config.window, reset, M.next, M.gcdump)
+    open_panel()
     redraw()
     return existing
   end
@@ -485,7 +499,7 @@ local function attach(pid, name, owner)
   else
     failed(p, tostring(started))
   end
-  panel.open(M.config.window, reset, M.next, M.gcdump)
+  open_panel()
   redraw()
   return p
 end
@@ -500,7 +514,7 @@ function M.attach(pid, name)
 end
 
 function M.open()
-  panel.open(M.config.window, reset, M.next, M.gcdump)
+  open_panel()
   redraw()
 end
 
@@ -615,14 +629,19 @@ local function captured(c)
     level = c.incomplete and vim.log.levels.WARN or level
   elseif c.status == "failed" then
     level = vim.log.levels.ERROR
+  elseif c.message then
+    result, level = "cancelled: " .. c.message, vim.log.levels.WARN
   end
   notify(("%s of %s (pid %d): %s"):format(c.label, c.name or "process", c.pid, result), level)
 end
 
---- Take a GC dump of the process shown, collected or not. It goes on if the process is detached
---- or leaves the list, and ends with a notification.
-function M.gcdump()
-  local tool, opts = capture.tools.gcdump, M.config.capture.gcdump
+--- Capture the process shown, collected or not. It goes on if the process is detached or leaves
+--- the list, and ends with a notification.
+---@param kind "gcdump"|"trace"
+---@param seconds integer
+---@param format string?
+local function take(kind, seconds, format)
+  local tool, opts = capture.tools[kind], M.config.capture[kind]
   local p = shown
   if not p then
     notify("No .NET process is shown: attach to one first", vim.log.levels.WARN)
@@ -630,13 +649,13 @@ function M.gcdump()
   end
   local who = ("%s (pid %d)"):format(p.name or "process", p.pid)
   if paused(p) then
-    notify(("%s is paused in the debugger: continue it, then take the %s"):format(who, tool.label), vim.log.levels.WARN)
+    notify(("%s is paused in the debugger: continue it, then take the %s"):format(who, tool.noun), vim.log.levels.WARN)
     return
   end
   local cmd = collector.find_cmd(opts.cmd, tool.cmd)
   if not cmd then
     notify(
-      opts.cmd and ("capture.gcdump.cmd is not an executable: %s"):format(opts.cmd)
+      opts.cmd and ("capture.%s.cmd is not an executable: %s"):format(kind, opts.cmd)
         or ("%s not found. Install it with `dotnet tool install -g %s`."):format(tool.cmd, tool.cmd),
       vim.log.levels.ERROR
     )
@@ -648,7 +667,8 @@ function M.gcdump()
     name = p.name,
     -- Absolute, with ~ expanded
     dir = vim.fn.fnamemodify(M.config.capture.output_dir or vim.fn.getcwd(), ":p"),
-    timeout = opts.timeout,
+    timeout = seconds,
+    format = format,
     on_change = function(c)
       if shown and shown.pid == c.pid then
         redraw()
@@ -662,8 +682,24 @@ function M.gcdump()
   redraw()
 end
 
---- Cancel the capture of the process shown or, if it has none, those of processes that have left
---- the list, which can no longer be shown.
+--- Take a GC dump of the process shown.
+function M.gcdump()
+  take("gcdump", M.config.capture.gcdump.timeout)
+end
+
+--- Trace the process shown.
+---@param seconds integer? `capture.trace.duration` by default
+function M.trace(seconds)
+  local opts = M.config.capture.trace
+  if seconds ~= nil and not valid_seconds(seconds) then
+    notify(("The duration of a trace is %s, not %s"):format(SECONDS, vim.inspect(seconds)), vim.log.levels.ERROR)
+    return
+  end
+  take("trace", seconds or opts.duration, opts.format)
+end
+
+--- Stop the capture of the process shown or, if it has none, those of processes that have left the
+--- list, which can no longer be shown. A GC dump is cancelled; a trace keeps what it has so far.
 function M.cancel()
   if shown and capture.cancel(shown.pid) then
     return
@@ -793,7 +829,7 @@ function M.hook_dap()
         ("%s (pid %d) was paused during its %s, which waits until it continues"):format(
           c.name or "process",
           c.pid,
-          c.label
+          c.noun
         ),
         vim.log.levels.WARN
       )
@@ -868,6 +904,12 @@ local function check_capture()
   local g = c.gcdump
   check(g, "cmd", "capture.gcdump.cmd", path(g.cmd), "a path", nil)
   check(g, "timeout", "capture.gcdump.timeout", valid_seconds(g.timeout), SECONDS, default.gcdump.timeout)
+  check(c, "trace", "capture.trace", type(c.trace) == "table", "a table", default.trace)
+  local t = c.trace
+  check(t, "cmd", "capture.trace.cmd", path(t.cmd), "a path", nil)
+  check(t, "duration", "capture.trace.duration", valid_seconds(t.duration), SECONDS, default.trace.duration)
+  local known = t.format == "NetTrace" or t.format == "Speedscope"
+  check(t, "format", "capture.trace.format", known, '"NetTrace" or "Speedscope"', default.trace.format)
 end
 
 ---@param opts DotnetCountersConfig?
