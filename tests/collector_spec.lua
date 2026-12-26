@@ -19,6 +19,29 @@ describe("collector failure", function()
     )
   end)
 
+  it("says which .NET runtime is missing", function()
+    -- What the .NET host prints, on exit code 150
+    assert.equals(
+      "Missing Microsoft.NETCore.App 8.0.0: dotnet-counters needs that .NET runtime",
+      collector.failure(
+        150,
+        0,
+        "You must install or update .NET to run this application.\n\n"
+          .. "App: /home/me/.dotnet/tools/dotnet-counters\n"
+          .. "Architecture: arm64\n"
+          .. "Framework: 'Microsoft.NETCore.App', version '8.0.0' (arm64)\n"
+          .. ".NET location: /usr/share/dotnet\n\n"
+          .. "No frameworks were found.\n\n"
+          .. "Learn more:\nhttps://aka.ms/dotnet/app-launch-failed\n"
+      )
+    )
+    -- Without any .NET there is no version to give
+    assert.equals(
+      "You must install .NET to run this application.",
+      collector.failure(131, 0, "You must install .NET to run this application.\n\n.NET location: Not found\n")
+    )
+  end)
+
   it("reads an error line", function()
     assert.equals(
       "Concurrent sessions are not supported.",

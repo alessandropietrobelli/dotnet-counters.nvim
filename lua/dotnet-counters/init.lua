@@ -88,10 +88,12 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
   callback = function()
     for _, p in ipairs(processes) do
       if p.collector then
-        p.collector:stop(true)
+        p.collector:stop()
         p.collector = nil
       end
     end
+    -- Also those stopped just before: nvim-dap ends its sessions first when Neovim exits
+    collector.leave()
   end,
 })
 
@@ -568,8 +570,13 @@ function M.load_dap()
   if tostring(dap):find("^module 'dap' not found") then
     return nil
   end
-  -- Requiring it again only says "previous error loading module": keep the first one
-  dap_error = dap_error or tostring(dap)
+  if not dap_error then
+    dap_error = tostring(dap)
+    -- Lua gives the reason only to the first that required it
+    if dap_error:find("previous error loading module", 1, true) then
+      dap_error = "it failed when it was first loaded, see `:messages`"
+    end
+  end
   return nil, dap_error
 end
 

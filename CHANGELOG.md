@@ -48,20 +48,23 @@ commands may land in a minor release; they will always be listed here.
   of a panel that stayed on screen and was no longer updated
   ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
 - `:edit` in the panel's window no longer replaces the panel ('winfixbuf'), and
-  after `:edit!` toggling opens the panel again instead of closing your file
+  after `:edit!` the window is yours: toggling opens the panel again instead of
+  closing your file
   ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
 - The panel opens with debug sessions also when nvim-dap's `plugin/` files ran
   before `setup()` without nvim-dap being loaded, and an nvim-dap that fails to
   load is reported, here and by `:checkhealth`, instead of counting as not
   installed
   ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
-- Without `setup()`, collectors no longer keep running after Neovim exits
+- Collectors no longer keep running after Neovim exits when `setup()` was not
+  called, or when they were stopped right before, as quitting during a debug
+  session does. Neovim waits for all of them together, for up to 2 seconds
   ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
 - `:checkhealth` reports a `dotnet-counters --version` that fails or times out,
   instead of OK with version "?"
   ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
-- A `dotnet-counters` whose .NET runtime is missing is reported as such, instead
-  of with the download link alone
+- A `dotnet-counters` whose .NET runtime is missing is reported with the version
+  it needs, instead of only "You must install or update .NET"
   ([#9](https://github.com/alessandropietrobelli/dotnet-counters.nvim/issues/9)).
 
 ## [0.2.0] - 2026-11-14

@@ -37,6 +37,25 @@ function M.is_open()
   return win ~= nil and vim.api.nvim_win_is_valid(win) and vim.api.nvim_win_get_buf(win) == buf
 end
 
+--- Give the window back, for another buffer. Unlike the other options, these two stay when the
+--- buffer changes.
+local function release()
+  local wo = vim.wo[win][0]
+  wo.winfixbuf = false
+  wo.winfixwidth = false
+  win = nil
+end
+
+vim.api.nvim_create_autocmd("BufWinEnter", {
+  group = vim.api.nvim_create_augroup("dotnet-counters-panel", { clear = true }),
+  callback = function(args)
+    -- `:edit!` replaced the panel
+    if vim.api.nvim_get_current_win() == win and args.buf ~= buf then
+      release()
+    end
+  end,
+})
+
 ---@param on_reset fun()
 ---@param on_next fun(step: integer)?
 local function ensure_buf(on_reset, on_next)
@@ -73,10 +92,9 @@ function M.open(opts, on_reset, on_next)
   local previous = vim.api.nvim_get_current_win()
   vim.cmd((opts.position == "left" and "topleft" or "botright") .. " vertical " .. opts.width .. "split")
   win = vim.api.nvim_get_current_win()
-  -- Local to the panel in this window: another buffer put there gets the usual options back
+  -- Local to the panel in this window: another buffer put there gets the usual options back, except
+  -- for those release() resets
   local wo = vim.wo[win][0]
-  -- A split of a 'winfixbuf' window has it too
-  wo.winfixbuf = false
   vim.api.nvim_win_set_buf(win, ensure_buf(on_reset, on_next))
   wo.number = false
   wo.relativenumber = false
@@ -96,13 +114,12 @@ function M.open(opts, on_reset, on_next)
 end
 
 function M.close()
-  if M.is_open() and not pcall(vim.api.nvim_win_close, win, true) then
+  -- It can also fail with the window closed, on an error in someone's WinClosed autocommand
+  if M.is_open() and not pcall(vim.api.nvim_win_close, win, true) and M.is_open() then
     -- The last window cannot be closed: leave an empty buffer in it instead
-    local wo = vim.wo[win][0]
-    wo.winfixbuf = false
-    -- Unlike the others, this one stays when the buffer changes
-    wo.winfixwidth = false
-    vim.api.nvim_win_set_buf(win, vim.api.nvim_create_buf(true, false))
+    local last = win
+    release()
+    vim.api.nvim_win_set_buf(last, vim.api.nvim_create_buf(true, false))
   end
   win = nil
 end

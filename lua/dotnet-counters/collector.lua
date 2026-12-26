@@ -16,6 +16,12 @@ M.exit_timeout = 5000
 -- attempts to start again after a rotation, and how many are made
 M.retry_delay = 500
 M.max_retries = 10
+-- How long those stopped have to exit when Neovim does, all together, in ms
+M.leave_timeout = 2000
+
+-- Every run whose process has not been seen to exit, whether or not a collector still uses it
+---@type table<DotnetCountersRun, true>
+local live = {}
 
 ---@class DotnetCountersCollectorOpts
 ---@field cmd string dotnet-counters executable
@@ -59,13 +65,13 @@ function M.failure(code, signal, output)
     local reported = ("\n" .. output):match("\n%[?[Ee][Rr][Rr][Oo][Rr][%]:]:?%s*([^\n]*%S)")
     return reported and vim.trim(reported)
   end
-  -- The .NET host, when the runtime the tool needs is missing: its last line is only a link
-  local msg = output:match("You must install or update %.NET[^\r\n]*")
-  if msg then
-    return msg
+  -- The .NET host, when the runtime the tool needs is missing: its first line does not say which
+  local framework, version = output:match("[Ff]ramework:? '([^'\n]+)', version '([^'\n]+)'")
+  if framework then
+    return ("Missing %s %s: dotnet-counters needs that .NET runtime"):format(framework, version)
   end
   -- "Error: ...", "[ERROR] ...": the word on its own, not inside a type name
-  msg = output:match("%f[%a][Ee][Rr][Rr][Oo][Rr]%f[%A]%]?:?%s*([^\n]*%S)")
+  local msg = output:match("%f[%a][Ee][Rr][Rr][Oo][Rr]%f[%A]%]?:?%s*([^\n]*%S)")
   if not msg then
     for inner in output:gmatch("%-%-%->%s*[%w%.`]+:%s*([^\n]*%S)") do
       msg = inner
@@ -157,6 +163,7 @@ function Collector:spawn()
     end)
   end)
   self.run = run
+  live[run] = true
 end
 
 --- A `dotnet-counters` exited: the one being stopped, the one being rotated, or one that ended
@@ -164,6 +171,7 @@ end
 ---@param run DotnetCountersRun
 ---@param err string?
 function Collector:exited(run, err)
+  live[run] = nil
   if self.run ~= run then
     -- Given up on earlier. It may have written the file again on its way out
     os.remove(run.file)
@@ -301,10 +309,8 @@ end
 
 --- Stop collecting. SIGINT, as Ctrl-C would, so that a dotnet-counters that handles it can close
 --- its session. What it wrote last is passed on when it exits, and its file is deleted only then,
---- since it could write it again. With `wait` (Neovim is exiting, so a deferred kill would never
---- run) it blocks until the process is gone, killing it after 2 s, and drops those samples.
----@param wait boolean?
-function Collector:stop(wait)
+--- since it could write it again.
+function Collector:stop()
   if self.stopping then
     return
   end
@@ -320,20 +326,37 @@ function Collector:stop(wait)
     if not self.rotating then
       proc:kill("sigint")
     end
-    if wait then
-      proc:wait(2000)
-    else
-      vim.defer_fn(function()
-        if not proc:is_closing() then
-          proc:kill("sigkill")
-        end
-      end, 3000)
+    vim.defer_fn(function()
+      if not proc:is_closing() then
+        proc:kill("sigkill")
+      end
+    end, 3000)
+  end
+end
+
+--- Neovim is exiting, so the kill stop() defers would never run: block until every process stopped,
+--- now or earlier, is gone, kill those that are not in time, and delete the files. Call it once all
+--- collectors are stopped.
+function M.leave()
+  local function all_exited()
+    for run in pairs(live) do
+      if not run.proc:is_closing() then
+        return false
+      end
+    end
+    return true
+  end
+  if not vim.wait(M.leave_timeout, all_exited, 20, true) then
+    for run in pairs(live) do
+      if not run.proc:is_closing() then
+        run.proc:kill("sigkill")
+      end
     end
   end
-  if wait then
+  for run in pairs(live) do
     os.remove(run.file)
-    self.run = nil
   end
+  live = {}
 end
 
 return M

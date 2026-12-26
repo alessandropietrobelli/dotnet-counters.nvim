@@ -79,9 +79,6 @@ describe("collector", function()
       function proc:is_closing()
         return self.closed
       end
-      function proc:wait(ms)
-        self.waited = ms
-      end
       -- What the test calls to make it exit
       function proc:exit(code, signal, output)
         self.closed = true
@@ -115,8 +112,9 @@ describe("collector", function()
     vim.system, vim.defer_fn, vim.schedule = real.system, real.defer_fn, real.schedule
     vim.uv.new_timer, vim.uv.kill = real.new_timer, real.kill
     for _, proc in ipairs(procs) do
-      os.remove(proc.file)
+      proc.closed = true
     end
+    collector.leave()
   end)
 
   -- Two events are more than max_file_size
@@ -317,14 +315,73 @@ describe("collector", function()
     assert.are.same({}, exits)
   end)
 
-  it("waits for a process being rotated when Neovim exits", function()
-    rotate()
-    c:stop(true)
-    assert.are.equal(2000, procs[1].waited)
-    assert.is_false(exists(procs[1]))
-    procs[1]:exit(0, 2)
-    assert.are.equal(1, #procs)
-    assert.are.same({}, exits)
+  describe("when Neovim exits", function()
+    local real_wait, waits
+
+    before_each(function()
+      real_wait, waits = vim.wait, {}
+    end)
+
+    after_each(function()
+      vim.wait = real_wait
+    end)
+
+    -- Leave while `during` happens
+    local function leave(during)
+      vim.wait = function(ms, done, _, fast_only)
+        assert.is_true(fast_only, "no scheduled function may start another one")
+        table.insert(waits, ms)
+        during()
+        return done()
+      end
+      collector.leave()
+    end
+
+    it("waits for a process being rotated", function()
+      rotate()
+      c:stop()
+      leave(function()
+        procs[1].closed = true
+      end)
+      assert.are.same({ 2000 }, waits)
+      assert.are.same({ "sigint" }, procs[1].signals)
+      assert.is_false(exists(procs[1]))
+      procs[1]:exit(0, 2)
+      assert.are.equal(1, #procs)
+      assert.are.same({}, exits)
+    end)
+
+    it("kills those still there after one wait for all", function()
+      local other = collector.start({
+        cmd = "dotnet-counters",
+        pid = PID,
+        counters = "System.Runtime",
+        refresh_interval = 1,
+        max_file_size = 150,
+        on_events = function() end,
+        on_exit = function() end,
+      })
+      append(procs[1], event(1))
+      append(procs[2], event(2))
+      c:stop()
+      other:stop()
+      leave(function()
+        procs[2].closed = true
+      end)
+      assert.are.same({ 2000 }, waits)
+      assert.are.same({ "sigint", "sigkill" }, procs[1].signals)
+      assert.are.same({ "sigint" }, procs[2].signals)
+      assert.is_false(exists(procs[1]))
+      assert.is_false(exists(procs[2]))
+    end)
+
+    it("does not wait for one that has exited", function()
+      c:stop()
+      procs[1]:exit(0, 0)
+      procs[1].closed = false
+      leave(function() end)
+      assert.are.same({ "sigint" }, procs[1].signals)
+    end)
   end)
 
   it("reads the last samples when the process ends, without rotating", function()

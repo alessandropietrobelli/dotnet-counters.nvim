@@ -3,7 +3,7 @@
 -- A script standing for dotnet-counters
 local function script(body)
   local path = vim.fn.tempname()
-  vim.fn.writefile({ "#!/bin/sh", body }, path)
+  vim.fn.writefile(vim.split("#!/bin/sh\n" .. body, "\n"), path)
   vim.fn.setfperm(path, "rwx------")
   return path
 end
@@ -32,6 +32,12 @@ local function fake_dap()
     end
   end
   return dap
+end
+
+local function wait_gone(pid)
+  return vim.wait(2000, function()
+    return select(3, vim.uv.kill(pid, 0)) == "ESRCH"
+  end)
 end
 
 describe("failures", function()
@@ -84,11 +90,6 @@ describe("failures", function()
       assert.are.equal("Could not list the .NET processes: boom", pick("echo '[ERROR] boom'"))
     end)
 
-    it("says that the .NET runtime is missing", function()
-      local msg = pick("echo 'You must install or update .NET to run this application.'; echo https://x; exit 150")
-      assert.is_truthy(msg:find("You must install or update .NET", 1, true))
-    end)
-
     it("reports a dotnet-counters that cannot be spawned", function()
       vim.system = function()
         error("EACCES: permission denied", 0)
@@ -96,10 +97,13 @@ describe("failures", function()
       assert.is_truthy(pick("exit 0"):find("EACCES", 1, true))
     end)
 
-    it("gives up on one that does not answer", function()
-      dc.ps_timeout = 200
-      assert.is_truthy(pick("exec sleep 5"):find("did not answer in 0.2 s", 1, true))
-      vim.wait(300)
+    it("gives up on one that does not answer, and kills it", function()
+      local pidfile = vim.fn.tempname()
+      dc.ps_timeout = 500
+      local msg = pick(("echo $$ > '%s'; exec sleep 5"):format(pidfile))
+      assert.is_truthy(msg:find("did not answer in 0.5 s", 1, true))
+      assert.is_true(wait_gone(tonumber(vim.fn.readfile(pidfile)[1])))
+      vim.wait(100)
       assert.are.equal(1, #notified)
     end)
 
@@ -163,6 +167,7 @@ describe("failures", function()
         start = function()
           return { stop = function() end }
         end,
+        leave = function() end,
       }
       package.loaded["dotnet-counters"] = nil
       dc = require("dotnet-counters")
@@ -189,9 +194,47 @@ describe("failures", function()
       vim.cmd("edit! " .. script("exit 0"))
       local file = vim.api.nvim_get_current_buf()
       assert.is_true(vim.wo.number)
+      assert.is_false(vim.wo.winfixbuf)
+      assert.is_false(vim.wo.winfixwidth)
       dc.toggle()
       assert.are.equal(1, #panel_windows())
       assert.are.equal(file, vim.api.nvim_win_get_buf(win))
+      -- The new panel is held in turn, and the file's window left alone
+      assert.is_true(vim.wo[panel_windows()[1]].winfixbuf)
+      vim.cmd.edit(script("exit 0"))
+      assert.are.equal(win, vim.api.nvim_get_current_win())
+    end)
+
+    it("leaves its window also to a buffer that another one shows", function()
+      local shown = vim.api.nvim_get_current_buf()
+      dc.open()
+      vim.api.nvim_set_current_win(panel_windows()[1])
+      vim.cmd("buffer! " .. shown)
+      assert.is_false(vim.wo.winfixbuf)
+      assert.is_false(vim.wo.winfixwidth)
+    end)
+
+    it("stays held while other windows change buffer", function()
+      dc.open()
+      vim.cmd.edit(script("exit 0"))
+      assert.is_true(vim.wo[panel_windows()[1]].winfixbuf)
+      dc.toggle()
+      assert.are.same({}, panel_windows())
+    end)
+
+    it("closes despite an error in another plugin's WinClosed autocommand", function()
+      dc.open()
+      local id = vim.api.nvim_create_autocmd("WinClosed", {
+        callback = function()
+          error("not ours")
+        end,
+      })
+      local ok, err = pcall(dc.close)
+      vim.api.nvim_del_autocmd(id)
+      assert.is_true(ok, err)
+      assert.are.same({}, panel_windows())
+      dc.toggle()
+      assert.are.equal(1, #panel_windows())
     end)
 
     it("opens from a 'winfixbuf' window", function()
@@ -214,6 +257,28 @@ describe("failures", function()
       -- The first error is kept: a second require only says there was one
       local _, err = dc.load_dap()
       assert.is_truthy(err:find("kaboom", 1, true))
+    end)
+
+    it("does not pass off the second error as the reason", function()
+      package.preload["dap"] = function()
+        error("kaboom")
+      end
+      dc.setup({})
+      assert.is_false((pcall(require, "dap")))
+      assert.are.equal(
+        "nvim-dap failed to load, so the panel will not open with debug sessions: "
+          .. "it failed when it was first loaded, see `:messages`",
+        wait_for_message()
+      )
+      vim.wait(50)
+      assert.are.equal(1, #notified)
+    end)
+
+    it("is watched for once, however many times setup() runs", function()
+      dc.setup({})
+      local count = #package.loaders
+      dc.setup({})
+      assert.are.equal(count, #package.loaders)
     end)
 
     it("says nothing when it is not installed", function()
@@ -251,17 +316,20 @@ describe("failures", function()
   end)
 
   it("stops the collectors when Neovim exits, also without setup()", function()
-    local waited = {}
+    local calls = {}
     package.loaded["dotnet-counters.collector"] = {
       find_cmd = function()
         return "dotnet-counters"
       end,
       start = function()
         return {
-          stop = function(_, wait)
-            table.insert(waited, wait or false)
+          stop = function()
+            table.insert(calls, "stop")
           end,
         }
+      end,
+      leave = function()
+        table.insert(calls, "leave")
       end,
     }
     package.loaded["dotnet-counters"] = nil
@@ -269,10 +337,30 @@ describe("failures", function()
     dc.attach(100)
     vim.api.nvim_exec_autocmds("VimLeavePre", {})
     package.loaded["dotnet-counters.collector"] = nil
-    assert.are.same({ true }, waited)
+    assert.are.same({ "stop", "leave" }, calls)
     dc.setup({})
     dc.setup({})
     assert.are.equal(1, #vim.api.nvim_get_autocmds({ group = "dotnet-counters", event = "VimLeavePre" }))
+  end)
+
+  it("kills a collector stopped right before Neovim exits", function()
+    package.loaded["dotnet-counters.collector"] = nil
+    package.loaded["dotnet-counters"] = nil
+    dc = require("dotnet-counters")
+    require("dotnet-counters.collector").leave_timeout = 200
+    local pidfile = vim.fn.tempname()
+    -- Ignores SIGINT, also once it is sleep
+    dc.config.cmd = script(("trap '' INT\necho $$ > '%s'\nexec sleep 30"):format(pidfile))
+    dc.attach(vim.fn.getpid())
+    assert.is_true(vim.wait(3000, function()
+      return vim.fn.getfsize(pidfile) > 0
+    end))
+    local pid = tonumber(vim.fn.readfile(pidfile)[1])
+    dc.detach()
+    vim.wait(100)
+    assert.are.equal(0, vim.uv.kill(pid, 0))
+    vim.api.nvim_exec_autocmds("VimLeavePre", {})
+    assert.is_true(wait_gone(pid))
   end)
 
   describe("checkhealth", function()
@@ -304,6 +392,17 @@ describe("failures", function()
         }
       end
       assert.is_truthy(check("exit 0"):find("--version` failed: no answer in 5 s", 1, true))
+    end)
+
+    it("reports one that cannot be spawned", function()
+      vim.system = function()
+        error("EACCES: permission denied", 0)
+      end
+      assert.is_truthy(check("exit 0"):find("--version` failed: EACCES: permission denied", 1, true))
+    end)
+
+    it("reports one that prints nothing", function()
+      assert.is_truthy(check("exit 0"):find("--version` failed: it printed nothing", 1, true))
     end)
 
     it("shows the version of one that works", function()
