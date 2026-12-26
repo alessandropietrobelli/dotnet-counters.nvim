@@ -49,6 +49,7 @@ jobs:
           nvim --headless -u NONE --cmd "set runtimepath+=$GITHUB_WORKSPACE" \
             -c "lua for _, m in ipairs({
                   'dotnet-counters',
+                  'dotnet-counters.capture',
                   'dotnet-counters.collector',
                   'dotnet-counters.health',
                   'dotnet-counters.metrics',

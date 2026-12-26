@@ -19,6 +19,8 @@ describe(":DotnetCounters", function()
       detach_all = record("detach_all"),
       next = record("next"),
       reset = record("reset"),
+      gcdump = record("gcdump"),
+      cancel = record("cancel"),
     }
     vim.notify = function(msg)
       table.insert(notified, msg)
@@ -39,6 +41,8 @@ describe(":DotnetCounters", function()
     vim.cmd("DotnetCounters prev")
     vim.cmd("DotnetCounters attach 123")
     vim.cmd("DotnetCounters attach")
+    vim.cmd("DotnetCounters gcdump")
+    vim.cmd("DotnetCounters cancel")
     vim.cmd("DotnetCounters")
     assert.same({
       { "detach_all" },
@@ -47,6 +51,8 @@ describe(":DotnetCounters", function()
       { "next", -1 },
       { "attach", 123 },
       { "pick" },
+      { "gcdump" },
+      { "cancel" },
       { "toggle" },
     }, calls)
   end)
@@ -61,6 +67,8 @@ describe(":DotnetCounters", function()
   it("completes the subcommands, and all after detach", function()
     local subs = vim.fn.getcompletion("DotnetCounters ", "cmdline")
     assert.is_true(vim.tbl_contains(subs, "next") and vim.tbl_contains(subs, "prev"))
+    assert.same({ "gcdump" }, vim.fn.getcompletion("DotnetCounters g", "cmdline"))
+    assert.same({ "cancel", "close" }, vim.fn.getcompletion("DotnetCounters c", "cmdline"))
     assert.same({ "all" }, vim.fn.getcompletion("DotnetCounters detach ", "cmdline"))
     assert.same({}, vim.fn.getcompletion("DotnetCounters detach all ", "cmdline"))
     assert.same({}, vim.fn.getcompletion("DotnetCounters next ", "cmdline"))

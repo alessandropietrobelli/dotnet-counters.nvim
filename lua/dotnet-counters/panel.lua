@@ -58,7 +58,8 @@ vim.api.nvim_create_autocmd("BufWinEnter", {
 
 ---@param on_reset fun()
 ---@param on_next fun(step: integer)?
-local function ensure_buf(on_reset, on_next)
+---@param on_gcdump fun()?
+local function ensure_buf(on_reset, on_next, on_gcdump)
   if buf and vim.api.nvim_buf_is_valid(buf) then
     return buf
   end
@@ -79,13 +80,17 @@ local function ensure_buf(on_reset, on_next)
       on_next(-1)
     end, { buffer = buf, desc = "Show the previous .NET process" })
   end
+  if on_gcdump then
+    vim.keymap.set("n", "D", on_gcdump, { buffer = buf, desc = "Take a GC dump of the .NET process shown" })
+  end
   return buf
 end
 
 ---@param opts {position: "left"|"right", width: integer}
 ---@param on_reset fun()
 ---@param on_next fun(step: integer)? cycle between the processes collected
-function M.open(opts, on_reset, on_next)
+---@param on_gcdump fun()? take a GC dump of the process shown
+function M.open(opts, on_reset, on_next, on_gcdump)
   if M.is_open() then
     return
   end
@@ -95,7 +100,7 @@ function M.open(opts, on_reset, on_next)
   -- Local to the panel in this window: another buffer put there gets the usual options back, except
   -- for those release() resets
   local wo = vim.wo[win][0]
-  vim.api.nvim_win_set_buf(win, ensure_buf(on_reset, on_next))
+  vim.api.nvim_win_set_buf(win, ensure_buf(on_reset, on_next, on_gcdump))
   wo.number = false
   wo.relativenumber = false
   wo.signcolumn = "no"

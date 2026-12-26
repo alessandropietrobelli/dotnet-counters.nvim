@@ -98,6 +98,7 @@ in the diff. Close the issue in the last line, as `Closes #41`.
 |---|---|
 | `lua/dotnet-counters/init.lua` | `setup`, configuration, attach/detach, the nvim-dap hooks |
 | `lua/dotnet-counters/collector.lua` | runs `dotnet-counters collect`, tails its output file, rotates it |
+| `lua/dotnet-counters/capture.lua` | runs the tools that capture a process to a file, such as `dotnet-gcdump`; knows nothing of the process list |
 | `lua/dotnet-counters/parser.lua` | cuts complete events out of the JSON while it is still being written |
 | `lua/dotnet-counters/metrics.lua` | maps .NET 8 and .NET 9+ counters onto one set of metrics; ticks, history, totals |
 | `lua/dotnet-counters/render.lua` | panel lines, graphs and highlights — pure, no window access |
@@ -119,8 +120,9 @@ hand-written event: the counter names, units and tag formats are exactly what te
 ## Scope
 
 This is a *live metrics panel*. Things that belong here: reading runtime and ASP.NET Core counters
-and showing them while the app runs. Things that do not: traces and CPU profiles (`dotnet-trace`),
-memory dumps (`dotnet-dump`), stepping and breakpoints (`nvim-dap`).
+and showing them while the app runs, and capturing GC dumps and traces of the process on the panel
+with Microsoft's tools (`dotnet-gcdump`, `dotnet-trace`). Things that do not: opening and analysing
+what was captured, full memory dumps (`dotnet-dump`), stepping and breakpoints (`nvim-dap`).
 
 ## License
 

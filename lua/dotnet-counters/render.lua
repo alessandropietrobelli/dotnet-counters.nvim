@@ -241,12 +241,47 @@ end
 ---@field index integer? position of this process among all of them
 ---@field count integer? number of processes
 
+---@field capture DotnetCountersCaptureView? the capture of this process, going on or ended
+
+---@class DotnetCountersCaptureView
+---@field label string "GC dump"
+---@field status "running"|"stopping"|"done"|"cancelled"|"failed"
+---@field elapsed integer seconds
+---@field file string
+---@field size integer? bytes, when done
+---@field incomplete boolean? done, but something is missing: `message` says what
+---@field message string? why it failed
+
 ---@class DotnetCountersBuildOpts
 ---@field width integer
 ---@field graph_height integer
 ---@field thresholds table?
 ---@field total_memory number?
 ---@field custom_graphs string[]? custom instruments drawn with a full graph
+
+--- One line about a capture. When done it gives the file's name; the notification had its path.
+---@param b DotnetCountersBuilder
+---@param c DotnetCountersCaptureView
+---@param width integer
+local function capture_line(b, c, width)
+  local text, hl
+  if c.status == "running" then
+    text, hl = ("◌ %s… %d s"):format(c.label, c.elapsed), "DotnetCountersPaused"
+  elseif c.status == "stopping" then
+    text, hl = ("◌ %s: stopping…"):format(c.label), "DotnetCountersPaused"
+  elseif c.status == "done" and c.incomplete then
+    text = ("▲ %s %s, %s"):format(c.label, M.bytes(c.size), c.message)
+    hl = "DotnetCountersPaused"
+  elseif c.status == "done" then
+    text = ("✓ %s %s: %s"):format(c.label, M.bytes(c.size), vim.fs.basename(c.file))
+    hl = "DotnetCountersRunning"
+  elseif c.status == "cancelled" then
+    text, hl = ("■ %s cancelled"):format(c.label), "DotnetCountersMuted"
+  else
+    text, hl = ("✗ %s failed: %s"):format(c.label, c.message), "DotnetCountersHigh"
+  end
+  b:add({ { M.fit(text, width), hl } })
+end
 
 --- Build the whole panel.
 ---@param state DotnetCountersState
@@ -301,6 +336,9 @@ function M.build(state, view, opts)
   end
   if view.waiting and view.received then
     b:add({ { M.fit(("No new data for %g s, still waiting."):format(view.waiting), width), "DotnetCountersPaused" } })
+  end
+  if view.capture then
+    capture_line(b, view.capture, width)
   end
   -- The other processes listed (collecting or stopped), one line each
   for _, other in ipairs(view.others or {}) do
