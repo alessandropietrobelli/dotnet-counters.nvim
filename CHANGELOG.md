@@ -9,6 +9,8 @@ commands may land in a minor release; they will always be listed here.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-27
+
 ### Added
 
 - `T` in the panel and `:DotnetCounters trace [seconds]` trace the process shown
@@ -177,7 +179,8 @@ First public release.
 - On .NET 9+ the thread pool's thread and queue counts are reported as deltas,
   so the panel shows work items per second instead.
 
-[Unreleased]: https://github.com/alessandropietrobelli/dotnet-counters.nvim/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/alessandropietrobelli/dotnet-counters.nvim/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/alessandropietrobelli/dotnet-counters.nvim/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/alessandropietrobelli/dotnet-counters.nvim/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/alessandropietrobelli/dotnet-counters.nvim/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/alessandropietrobelli/dotnet-counters.nvim/compare/v0.1.0...v0.1.1
